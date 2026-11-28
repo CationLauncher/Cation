@@ -1,0 +1,12 @@
+/target/
+*.rs.bk
+*.pdb
+.DS_Store
+
+# Environment files
+*.env
+.env.*
+
+# Editors
+.idea/
+.vscode/

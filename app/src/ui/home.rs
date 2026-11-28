@@ -1,0 +1,479 @@
+//! Home view.
+//!
+//! Provides Java / instance / account selection, offline username input, login and
+//! launch controls, and the device code and profile display.
+
+use std::path::PathBuf;
+
+use cation_core::config::AppConfig;
+use cation_core::models::{MinecraftProfile, UserType};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use cation_core::java::JavaVersion;
+use cation_core::launcher::{
+    HostInfo, LaunchRequest, discover_instances, launch as launch_game, minecraft_path,
+};
+use cation_core::net::auth::{self, LoginState};
+
+/// Opens the centered 960x540 main window.
+pub fn open_home_window(cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(960.), px(540.)), cx)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Cation Launcher".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| HomeView::new(window, cx))
+    })
+    .expect("failed to open window");
+}
+
+/// Async load state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum LoadState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded,
+    Failed(String),
+}
+
+/// Select item with a display label separate from its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectItem {
+    pub value: String,
+    pub display: String,
+}
+
+impl SelectItem {
+    pub fn new(value: impl Into<String>, display: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            display: display.into(),
+        }
+    }
+}
+
+impl SearchableListItem for SelectItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.display.clone().into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+/// Main view state. Async results call `cx.notify()` after updating.
+pub struct HomeView {
+    config: AppConfig,
+
+    java_state: Entity<SelectState<Vec<SelectItem>>>,
+    instance_state: Entity<SelectState<Vec<SelectItem>>>,
+    user_type_state: Entity<SelectState<Vec<SelectItem>>>,
+    username_state: Entity<InputState>,
+
+    java_versions: Vec<JavaVersion>,
+    game_instances: Vec<PathBuf>,
+    user_type: UserType,
+    username: String,
+
+    login_state: LoginState,
+    java_load: LoadState,
+    launch_state: LoadState,
+    /// Device-code verification URL already opened in the browser.
+    opened_device_uri: Option<String>,
+
+    _subscriptions: Vec<Subscription>,
+    java_task: Task<()>,
+    login_task: Task<()>,
+    launch_task: Task<()>,
+}
+
+impl HomeView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = AppConfig::load();
+
+        // Build the instance list up front.
+        let root = config.minecraft_path.clone().unwrap_or_else(minecraft_path);
+        let instances = discover_instances(&root);
+        let instance_items: Vec<SelectItem> = instances
+            .iter()
+            .map(|path| {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                SelectItem::new(path.display().to_string(), name)
+            })
+            .collect();
+
+        let java_state = cx.new(|cx| SelectState::new(Vec::<SelectItem>::new(), None, window, cx));
+        let instance_state =
+            cx.new(|cx| SelectState::new(instance_items, Some(IndexPath::default()), window, cx));
+        let user_type_state = cx.new(|cx| {
+            SelectState::new(
+                vec![
+                    SelectItem::new(UserType::Msa.as_arg(), UserType::Msa.display()),
+                    SelectItem::new(UserType::Legacy.as_arg(), UserType::Legacy.display()),
+                ],
+                Some(IndexPath::default()),
+                window,
+                cx,
+            )
+        });
+        let username_state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Username")
+                .default_value("shatyuka")
+        });
+
+        let mut subscriptions = Vec::new();
+        // Follow the system light/dark appearance, including runtime changes.
+        Theme::change(ThemeMode::from(window.appearance()), None, cx);
+        subscriptions.push(window.observe_window_appearance(|window, cx| {
+            Theme::change(ThemeMode::from(window.appearance()), None, cx);
+        }));
+        subscriptions.push(cx.subscribe_in(
+            &username_state,
+            window,
+            |this, state, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.username = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &user_type_state,
+            window,
+            |this, state, _event: &SelectEvent<Vec<SelectItem>>, _, cx| {
+                let selected = state.read(cx).selected_value().cloned();
+                this.user_type = match selected.as_deref() {
+                    Some("msa") => UserType::Msa,
+                    _ => UserType::Legacy,
+                };
+                cx.notify();
+            },
+        ));
+
+        let mut view = Self {
+            config,
+            java_state,
+            instance_state,
+            user_type_state,
+            username_state,
+            java_versions: Vec::new(),
+            game_instances: instances,
+            user_type: UserType::Msa,
+            username: "shatyuka".to_owned(),
+            login_state: LoginState::Idle,
+            java_load: LoadState::Loading,
+            launch_state: LoadState::Idle,
+            opened_device_uri: None,
+            _subscriptions: subscriptions,
+            java_task: Task::ready(()),
+            login_task: Task::ready(()),
+            launch_task: Task::ready(()),
+        };
+        view.start_java_probe(window, cx);
+        view
+    }
+
+    /// Java detection runs off the UI thread.
+    fn start_java_probe(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.java_task = cx.spawn_in(window, async move |this, cx| {
+            let versions = cation_core::java::java_list().await;
+            let items: Vec<SelectItem> = versions
+                .iter()
+                .map(|java| SelectItem::new(java.path.display().to_string(), java.to_string()))
+                .collect();
+            let has_versions = !versions.is_empty();
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.java_state.update(cx, |state, cx| {
+                        state.set_items(items, window, cx);
+                        // Select the highest Java version.
+                        if has_versions {
+                            state.set_selected_index(Some(IndexPath::default()), window, cx);
+                        }
+                    });
+                    this.java_versions = versions;
+                    this.java_load = LoadState::Loaded;
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn selected_java(&self, cx: &App) -> Option<&JavaVersion> {
+        let path = self.java_state.read(cx).selected_value()?.clone();
+        self.java_versions
+            .iter()
+            .find(|java| java.path.display().to_string() == path)
+    }
+
+    fn selected_instance(&self, cx: &App) -> Option<&PathBuf> {
+        let path = self.instance_state.read(cx).selected_value()?.clone();
+        self.game_instances
+            .iter()
+            .find(|p| p.display().to_string() == path)
+    }
+
+    fn login(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.config.has_microsoft_client_id() {
+            self.login_state = LoginState::Failed(format!(
+                "{} is not configured",
+                cation_core::config::ENV_MICROSOFT_CLIENT_ID
+            ));
+            cx.notify();
+            return;
+        }
+        let client_id = self.config.microsoft_client_id.clone();
+        let (sender, mut receiver) = tokio::sync::watch::channel(LoginState::Idle);
+        self.login_state = LoginState::Polling;
+        self.opened_device_uri = None;
+        cx.notify();
+
+        self.login_task = cx.spawn_in(window, async move |this, cx| {
+            // Login and state pushing run concurrently.
+            let refresh = smol::unblock(cation_core::credentials::load_refresh_token).await;
+            let refresh_token = match refresh {
+                Ok(token) => token,
+                Err(err) => {
+                    tracing::warn!("cannot read token cache: {err}");
+                    None
+                }
+            };
+            let login = auth::authenticate(&client_id, refresh_token.as_deref(), sender);
+            let push = async move {
+                while receiver.changed().await.is_ok() {
+                    let state = receiver.borrow().clone();
+                    let device_uri = match &state {
+                        auth::LoginState::WaitingForUser {
+                            verification_uri, ..
+                        } => Some(verification_uri.clone()),
+                        _ => None,
+                    };
+                    let _ = cx.update(|_, app| {
+                        if let Some(uri) = device_uri {
+                            let should_open = this
+                                .read_with(app, |view, _| {
+                                    view.opened_device_uri.as_deref() != Some(uri.as_str())
+                                })
+                                .unwrap_or(false);
+                            if should_open {
+                                app.open_url(&uri);
+                                let _ = this.update(app, |this, _| {
+                                    this.opened_device_uri = Some(uri);
+                                });
+                            }
+                        }
+                        let _ = this.update(app, |this, cx| {
+                            this.login_state = state;
+                            cx.notify();
+                        });
+                    });
+                }
+            };
+            let (login_result, ()) = smol::future::zip(login, push).await;
+            match login_result {
+                Ok(outcome) => {
+                    if let Some(token) = outcome.refresh_token
+                        && let Err(err) = smol::unblock(move || {
+                            cation_core::credentials::save_refresh_token(&token)
+                        })
+                        .await
+                    {
+                        tracing::warn!("cannot save token cache: {err}");
+                    }
+                }
+                Err(err) => tracing::warn!("login failed: {err}"),
+            }
+        });
+    }
+
+    fn start_game(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(java) = self.selected_java(cx).cloned() else {
+            self.launch_state = LoadState::Failed("No Java version selected".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(instance) = self.selected_instance(cx).cloned() else {
+            self.launch_state = LoadState::Failed("No game instance selected".to_owned());
+            cx.notify();
+            return;
+        };
+        let profile = match &self.login_state {
+            LoginState::Succeeded { profile } => Some(profile.clone()),
+            _ => None,
+        };
+        if self.user_type == UserType::Msa && profile.is_none() {
+            self.launch_state = LoadState::Failed("Please log in first".to_owned());
+            cx.notify();
+            return;
+        }
+        let (username, user_id, access_token) = match profile {
+            Some(MinecraftProfile {
+                name,
+                id,
+                access_token,
+            }) => (name, id, access_token),
+            None => (self.username.clone(), String::new(), String::new()),
+        };
+        let user_type = self.user_type;
+        let max_memory_mb = self.config.max_memory_mb;
+        let game_dir = self.config.minecraft_path.clone();
+
+        self.launch_state = LoadState::Loading;
+        cx.notify();
+        self.launch_task = cx.spawn_in(window, async move |this, cx| {
+            let result: Result<(), String> = cx
+                .background_spawn(async move {
+                    let request = LaunchRequest {
+                        instance: &instance,
+                        java_bin: &java.path,
+                        game_dir: game_dir.as_deref(),
+                        username: &username,
+                        user_type,
+                        user_id: &user_id,
+                        access_token: &access_token,
+                        max_memory_mb,
+                    };
+                    launch_game(&request, &HostInfo::detect())
+                        .map(|_| ())
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            let _ = cx.update(|_, app| {
+                let _ = this.update(app, |this, cx| {
+                    this.launch_state = match result {
+                        Ok(()) => LoadState::Loaded,
+                        Err(err) => LoadState::Failed(err),
+                    };
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn status_text(&self) -> String {
+        match &self.java_load {
+            LoadState::Loading => "Detecting Java...".to_owned(),
+            LoadState::Failed(err) => format!("Java detection failed: {err}"),
+            _ => match &self.launch_state {
+                LoadState::Loading => "Starting game...".to_owned(),
+                LoadState::Loaded => "Game started".to_owned(),
+                LoadState::Failed(err) => err.clone(),
+                LoadState::Idle => String::new(),
+            },
+        }
+    }
+}
+
+impl Render for HomeView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Device code and profile name are shown separately.
+        let (ms_code, profile_name, device_uri) = match &self.login_state {
+            LoginState::Idle => (String::new(), String::new(), None),
+            LoginState::WaitingForUser {
+                user_code,
+                verification_uri,
+            } => (
+                format!("Code: {user_code}"),
+                String::new(),
+                Some(verification_uri.clone()),
+            ),
+            LoginState::Polling => (
+                "Waiting for Microsoft login...".to_owned(),
+                String::new(),
+                None,
+            ),
+            LoginState::Succeeded { profile } => (String::new(), profile.name.clone(), None),
+            LoginState::Failed(err) => (format!("Login failed: {err}"), String::new(), None),
+        };
+        let is_offline = self.user_type == UserType::Legacy;
+        let is_msa = self.user_type == UserType::Msa;
+        let status = self.status_text();
+
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .items_start()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            // Select / Input render a `size_full()` outer element; wrapping each
+            // in a fixed-height div keeps them from sharing the column height.
+            .child(
+                div()
+                    .h_8()
+                    .w_full()
+                    .child(Select::new(&self.java_state).placeholder("Java")),
+            )
+            .child(
+                div()
+                    .h_8()
+                    .w_full()
+                    .child(Select::new(&self.instance_state).placeholder("Game instance")),
+            )
+            .child(
+                div()
+                    .h_8()
+                    .w_full()
+                    .child(Select::new(&self.user_type_state).placeholder("Account type")),
+            )
+            .when(is_offline, |this| {
+                this.child(
+                    div()
+                        .h_8()
+                        .w_full()
+                        .child(Input::new(&self.username_state).w_full()),
+                )
+            })
+            .when(is_msa, |this| {
+                let mut row = h_flex().gap_2().child(
+                    Button::new("login")
+                        .label("Login")
+                        .on_click(cx.listener(|this, _, window, cx| this.login(window, cx))),
+                );
+                if !ms_code.is_empty() {
+                    row = row.child(Label::new(ms_code));
+                }
+                if !profile_name.is_empty() {
+                    row = row.child(Label::new(profile_name));
+                }
+                // Manual fallback if the browser did not open.
+                if let Some(uri) = device_uri {
+                    row = row.child(
+                        Button::new("open-link")
+                            .label("Open link")
+                            .on_click(move |_, _, cx| cx.open_url(&uri)),
+                    );
+                }
+                this.child(div().h_8().child(row))
+            })
+            .child(
+                div().h_8().child(
+                    Button::new("start")
+                        .primary()
+                        .label("Start")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_game(window, cx))),
+                ),
+            )
+            .when(!status.is_empty(), |this| this.child(Label::new(status)))
+    }
+}

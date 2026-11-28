@@ -1,0 +1,41 @@
+[package]
+name = "cation-core"
+description = "Cation — data models, networking, Java detection and launching"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_repr.workspace = true
+jiff.workspace = true
+quick-xml.workspace = true
+sha1.workspace = true
+keyring.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+dirs.workspace = true
+smol.workspace = true
+zip.workspace = true
+regex.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winreg.workspace = true
+
+[dev-dependencies]
+futures-lite.workspace = true
+wiremock.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+
+[lints]
+workspace = true

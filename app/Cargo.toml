@@ -1,0 +1,26 @@
+[package]
+name = "cation-app"
+description = "Cation Minecraft launcher — application shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "cation"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+cation-core = { path = "../core" }
+smol.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[lints]
+workspace = true

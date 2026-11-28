@@ -1,0 +1,6 @@
+# Blocking process spawns must not run on the UI thread.
+disallowed-methods = [
+  { path = "std::process::Command::spawn", reason = "use smol::process::Command or run it in cx.background_spawn" },
+  { path = "std::process::Command::output", reason = "use smol::process::Command or run it in cx.background_spawn" },
+  { path = "std::process::Command::status", reason = "use smol::process::Command or run it in cx.background_spawn" },
+]
