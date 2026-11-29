@@ -120,8 +120,11 @@ fn platform_os_version() -> String {
     use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
     use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
+    const SIZE: usize = size_of::<OSVERSIONINFOW>();
+    // The struct is fixed at 276 bytes; the cast cannot truncate.
+    #[allow(clippy::cast_possible_truncation)]
     let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        dwOSVersionInfoSize: SIZE as u32,
         ..Default::default()
     };
     // SAFETY: `info` is a live stack value whose size field is set as the API
