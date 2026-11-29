@@ -400,7 +400,12 @@ mod tests {
                 size: 4,
             },
         );
-        assert!(job.path.ends_with("assets/objects/ab/abcdef0123456789"));
+        assert_eq!(
+            job.path,
+            Path::new("/mc/assets")
+                .join("objects/ab")
+                .join("abcdef0123456789")
+        );
         assert_eq!(
             job.url,
             "https://resources.download.minecraft.net/ab/abcdef0123456789"
@@ -453,12 +458,13 @@ mod tests {
             .insert("minecraft/sounds/a.ogg".to_owned(), object);
         let err = map_legacy_assets(&root, "legacy", &index).unwrap_err();
         let message = err.to_string();
+        // Both paths are named, in the separator the platform uses.
         assert!(
-            message.contains("objects/ff"),
+            message.contains(&source.display().to_string()),
             "the source path is named, got: {message}"
         );
         assert!(
-            message.contains("a.ogg"),
+            message.contains(&blocker.display().to_string()),
             "the target path is named, got: {message}"
         );
         assert!(
