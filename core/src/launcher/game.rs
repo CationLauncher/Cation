@@ -559,7 +559,11 @@ mod tests {
             max_memory_mb: 2048,
         };
         let args = build_arguments(&request, &client, &host()).unwrap();
-        assert!(args.contains(&"-Djava.library.path=/mc/versions/1.21/natives".to_owned()));
+        let natives = Path::new("/mc")
+            .join("versions")
+            .join("1.21")
+            .join("natives");
+        assert!(args.contains(&format!("-Djava.library.path={}", natives.display())));
         assert!(args.contains(&"-XstartOnFirstThread".to_owned()));
         assert!(args.contains(&"-Xmx2048M".to_owned()));
         assert!(args.contains(&"net.minecraft.client.main.Main".to_owned()));
