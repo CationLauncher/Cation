@@ -284,8 +284,9 @@ async fn a_transient_failure_is_retried() {
 async fn a_checksum_mismatch_is_not_retried() {
     let _guard = serial().await;
     let server = MockServer::start().await;
-    // The manifest declares the SHA1 of JAR but these bytes are served.
-    let game_dir = mount_with(&server, "badsum", 0, b"wrong").await;
+    // Same length as JAR, so the download completes and only the checksum
+    // disagrees; a short body would fail on length instead.
+    let game_dir = mount_with(&server, "badsum", 0, b"client-jaz").await;
     // SAFETY: set before any request is made in this test binary.
     unsafe {
         std::env::set_var(client::ENV_API_BASE_URL, server.uri());

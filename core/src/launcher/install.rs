@@ -3,9 +3,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use smol::channel::Sender;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::launcher::game::{HostInfo, match_rules};
@@ -14,8 +17,11 @@ use crate::net::download;
 use crate::net::minecraft::{asset_index, version_manifest};
 use crate::net::{ApiError, runtime};
 
-/// Concurrent downloads per install.
+/// Download threads per install; a single large file may use them all.
 const CONCURRENCY: usize = 64;
+
+/// Minimum interval between progress messages.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Asset object host; objects are addressed by their SHA1 prefix.
 const RESOURCES_URL: &str = "https://resources.download.minecraft.net";
@@ -299,6 +305,9 @@ fn map_legacy_assets(
 }
 
 /// Downloads the missing jobs concurrently, reporting cumulative bytes.
+///
+/// One budget serves the whole stage, so a large file spreads over all the
+/// threads once the others are done.
 async fn run_jobs(
     jobs: Vec<Job>,
     stage: InstallStage,
@@ -313,43 +322,97 @@ async fn run_jobs(
             pending.push(job);
         }
     }
-    let pending_total: u64 = pending.iter().map(|job| job.size).sum();
-    if let Some(sender) = sender {
-        let _ = sender.try_send(InstallProgress {
-            stage,
-            done: 0,
-            total: pending_total.max(1),
+    let total: u64 = pending.iter().map(|job| job.size).sum();
+    let progress = Arc::new(Progress {
+        stage,
+        sender: sender.cloned(),
+        total: total.max(1),
+        files: Mutex::new(Vec::with_capacity(pending.len())),
+        last: Mutex::new(None),
+    });
+    // Start at zero even when every file is already on disk.
+    progress.report(0);
+
+    let budget = Arc::new(Semaphore::new(CONCURRENCY));
+    let mut queue = JoinSet::new();
+    for job in pending {
+        let budget = Arc::clone(&budget);
+        let on_bytes: download::OnBytes = {
+            let progress = Arc::clone(&progress);
+            // A per-file slot, so an absolute count replaces the last one.
+            let index = progress.register();
+            Arc::new(move |bytes| progress.update(index, bytes))
+        };
+        queue.spawn(async move {
+            download::download(&job.url, &job.path, &job.sha1, job.size, &budget, &on_bytes)
+                .await
+                .map(|()| job.size)
         });
     }
-
-    let mut pending = pending.into_iter();
-    let mut queue = JoinSet::new();
-    let mut done = 0;
-    loop {
-        while queue.len() < CONCURRENCY {
-            let Some(job) = pending.next() else { break };
-            queue.spawn(async move {
-                download::download(&job.url, &job.path, &job.sha1)
-                    .await
-                    .map(|()| job.size)
-            });
-        }
-        let Some(joined) = queue.join_next().await else {
-            break;
-        };
+    while let Some(joined) = queue.join_next().await {
         let size = joined.map_err(|err| InstallError::Api(ApiError::Other(err.to_string())))??;
-        done += size;
         outcome.files += 1;
         outcome.bytes += size;
-        if let Some(sender) = sender {
-            let _ = sender.try_send(InstallProgress {
-                stage,
-                done,
-                total: pending_total.max(1),
-            });
-        }
     }
+    // The final chunk is often rate-limited away, so send it here.
+    progress.report(progress.total);
     Ok(outcome)
+}
+
+/// Byte counter of one stage, rate-limited so per-chunk updates cannot flood
+/// the UI.
+struct Progress {
+    stage: InstallStage,
+    sender: Option<Sender<InstallProgress>>,
+    total: u64,
+    /// Bytes on disk per file, indexed by `register`.
+    files: Mutex<Vec<u64>>,
+    /// Start of the current reporting interval; empty until the first report.
+    last: Mutex<Option<Instant>>,
+}
+
+impl Progress {
+    /// Reserves a slot for one file and returns its index.
+    fn register(&self) -> usize {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.push(0);
+        files.len() - 1
+    }
+
+    /// Replaces one file's count and reports the stage total.
+    fn update(&self, index: usize, bytes: u64) {
+        let done = {
+            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(slot) = files.get_mut(index) {
+                *slot = bytes;
+            }
+            files.iter().sum()
+        };
+        self.report(done);
+    }
+
+    /// Sends `done` unless the last message is too recent; a finished stage
+    /// always reports so it can reach 100%.
+    fn report(&self, done: u64) {
+        let Some(sender) = &self.sender else { return };
+        // A retried file can pass its size, so clamp before reporting.
+        let done = done.min(self.total);
+        let now = Instant::now();
+        {
+            let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_some_and(|last| now.duration_since(last) < PROGRESS_INTERVAL)
+                && done < self.total
+            {
+                return;
+            }
+            *last = Some(now);
+        }
+        let _ = sender.try_send(InstallProgress {
+            stage: self.stage,
+            done,
+            total: self.total,
+        });
+    }
 }
 
 /// Runs an install on the network runtime so callers stay executor-agnostic.
