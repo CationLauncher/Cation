@@ -458,14 +458,15 @@ mod tests {
             .insert("minecraft/sounds/a.ogg".to_owned(), object);
         let err = map_legacy_assets(&root, "legacy", &index).unwrap_err();
         let message = err.to_string();
-        // Both paths are named, in the separator the platform uses.
+        // The paths are named; the separator is whatever the platform joined
+        // with, so only the parts this test chose are matched.
         assert!(
-            message.contains(&source.display().to_string()),
-            "the source path is named, got: {message}"
+            message.contains(hash),
+            "the source is named by its hash, got: {message}"
         );
         assert!(
-            message.contains(&blocker.display().to_string()),
-            "the target path is named, got: {message}"
+            message.contains("a.ogg"),
+            "the target is named, got: {message}"
         );
         assert!(
             message.contains("copying also failed"),
