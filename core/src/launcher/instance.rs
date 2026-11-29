@@ -19,6 +19,12 @@ pub fn minecraft_path() -> PathBuf {
     }
 }
 
+/// Whether `<mc>/versions/<id>/<id>.json` and `<id>.jar` both exist.
+pub fn is_installed(root: &Path, id: &str) -> bool {
+    let dir = root.join("versions").join(id);
+    dir.join(format!("{id}.json")).is_file() && dir.join(format!("{id}.jar")).is_file()
+}
+
 /// Scans `<mc>/versions/*` directories containing both `<name>.json` and `<name>.jar`.
 pub fn discover_instances(root: &Path) -> Vec<PathBuf> {
     let versions = root.join("versions");
@@ -33,13 +39,7 @@ pub fn discover_instances(root: &Path) -> Vec<PathBuf> {
                 return None;
             }
             let name = path.file_name()?.to_str()?;
-            if path.join(format!("{name}.json")).is_file()
-                && path.join(format!("{name}.jar")).is_file()
-            {
-                Some(path)
-            } else {
-                None
-            }
+            is_installed(root, name).then_some(path)
         })
         .collect()
 }
@@ -49,8 +49,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_complete_versions_are_installed() {
+        let temp = std::env::temp_dir().join(format!("cation-installed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let complete = temp.join("versions/1.21");
+        std::fs::create_dir_all(&complete).unwrap();
+        std::fs::write(complete.join("1.21.json"), "{}").unwrap();
+        assert!(
+            !is_installed(&temp, "1.21"),
+            "a missing jar is not an install"
+        );
+        std::fs::write(complete.join("1.21.jar"), "").unwrap();
+        assert!(is_installed(&temp, "1.21"));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
     fn discovers_only_complete_instances() {
-        let temp = std::env::temp_dir().join(format!("cation-test-{}", std::process::id()));
+        let temp = std::env::temp_dir().join(format!("cation-discover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
         let complete = temp.join("versions/1.21");
         let incomplete = temp.join("versions/broken");
         let _ = std::fs::create_dir_all(&complete);

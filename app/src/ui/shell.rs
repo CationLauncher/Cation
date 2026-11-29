@@ -1,0 +1,121 @@
+//! Main window: a tab bar switching between the Home and Download views.
+
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::*;
+use gpui_kit::*;
+
+use cation_core::config::AppConfig;
+
+use super::download::DownloadView;
+use super::home::HomeView;
+
+/// Opens the centered 960x540 main window.
+pub fn open_home_window(cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::centered(None, size(px(960.), px(540.)), cx)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Cation Launcher".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, |window, cx| {
+        cx.new(|cx| ShellView::new(window, cx))
+    })
+    .expect("failed to open window");
+}
+
+/// Tabs, in display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabKind {
+    Home,
+    Download,
+}
+
+const TABS: &[(TabKind, &str)] = &[(TabKind::Home, "Home"), (TabKind::Download, "Download")];
+
+pub struct ShellView {
+    active: TabKind,
+    home: Entity<HomeView>,
+    download: Entity<DownloadView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ShellView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let config = AppConfig::load();
+        let home = cx.new(|cx| HomeView::new(config.clone(), window, cx));
+        let download = cx.new(|cx| DownloadView::new(&config, window, cx));
+
+        let mut subscriptions = Vec::new();
+        // Follow the system light/dark appearance, including runtime changes.
+        Theme::change(ThemeMode::from(window.appearance()), None, cx);
+        subscriptions.push(window.observe_window_appearance(|window, cx| {
+            Theme::change(ThemeMode::from(window.appearance()), None, cx);
+        }));
+
+        Self {
+            active: TabKind::Home,
+            home,
+            download,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, _)) = TABS.get(index) else {
+            return;
+        };
+        self.active = *kind;
+        // Refresh on entry: the game directory may have changed while the other
+        // tab was showing, in particular after an install.
+        match kind {
+            TabKind::Home => self
+                .home
+                .update(cx, |view, cx| view.reload_instances(window, cx)),
+            TabKind::Download => self
+                .download
+                .update(cx, |view, cx| view.refresh_installed(window, cx)),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for ShellView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = TABS
+            .iter()
+            .position(|(kind, _)| *kind == self.active)
+            .unwrap_or(0);
+        let tabs: Vec<Tab> = TABS
+            .iter()
+            .map(|(_, label)| Tab::new().label(*label))
+            .collect();
+
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                div()
+                    .w_full()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .px_4()
+                    .pt_2()
+                    .child(
+                        TabBar::new("shell-tabs")
+                            .underline()
+                            .selected_index(selected)
+                            .children(tabs)
+                            .on_click(cx.listener(|this, index, window, cx| {
+                                this.select(*index, window, cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().w_full().child(match self.active {
+                TabKind::Home => self.home.clone().into_any_element(),
+                TabKind::Download => self.download.clone().into_any_element(),
+            }))
+    }
+}

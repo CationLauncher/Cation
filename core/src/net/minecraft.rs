@@ -1,13 +1,11 @@
-//! Mojang version manifest and version JSON with SHA1 verification.
+//! Mojang version manifest, version JSON and asset index with SHA1 verification.
 
-use std::fmt::Write as _;
+use crate::models::minecraft::{AssetIndexFile, Client, VersionInfo, VersionManifest};
 
-use crate::models::minecraft::{Client, VersionInfo, VersionManifest};
-use sha1::{Digest, Sha1};
-use tokio::sync::OnceCell;
-
+use crate::net::download;
 use crate::net::runtime;
 use crate::net::{ApiError, Result, client};
+use tokio::sync::OnceCell;
 
 pub const VERSION_MANIFEST_URL: &str =
     "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
@@ -51,23 +49,18 @@ pub async fn client_json(id: &str) -> Result<Client> {
     let url = info.url.clone();
     let expected_sha1 = info.sha1.clone();
     runtime::run(async move {
-        let clients = client::get();
-        let response = clients.minecraft.get(clients.url(&url)).send().await?;
-        let bytes = client::check_status(response).await?.bytes().await?;
+        let bytes = download::fetch(&url, &expected_sha1).await?;
+        Ok(serde_json::from_slice(&bytes)?)
+    })
+    .await
+}
 
-        let mut hasher = Sha1::new();
-        hasher.update(&bytes);
-        let digest = hasher.finalize();
-        let mut actual = String::with_capacity(digest.len() * 2);
-        for byte in &digest {
-            let _ = write!(actual, "{byte:02x}");
-        }
-        if !actual.eq_ignore_ascii_case(&expected_sha1) {
-            return Err(ApiError::Sha1Mismatch {
-                expected: expected_sha1,
-                actual,
-            });
-        }
+/// Downloads an asset index and verifies its SHA1.
+pub async fn asset_index(index: &crate::models::minecraft::AssetIndex) -> Result<AssetIndexFile> {
+    let url = index.url.clone();
+    let expected_sha1 = index.sha1.clone();
+    runtime::run(async move {
+        let bytes = download::fetch(&url, &expected_sha1).await?;
         Ok(serde_json::from_slice(&bytes)?)
     })
     .await

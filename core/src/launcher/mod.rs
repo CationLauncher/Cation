@@ -3,6 +3,7 @@
 //! This domain layer does not depend on GPUI.
 
 pub mod game;
+pub mod install;
 pub mod instance;
 
 pub use game::{
@@ -10,4 +11,5 @@ pub use game::{
     launch_variables, match_rules, prepare_natives, read_client, replace_variables,
     split_command_line,
 };
-pub use instance::{discover_instances, minecraft_path};
+pub use install::{InstallError, InstallOutcome, InstallProgress, InstallStage, install_remote};
+pub use instance::{discover_instances, is_installed, minecraft_path};

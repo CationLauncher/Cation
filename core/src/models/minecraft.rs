@@ -136,6 +136,26 @@ pub struct AssetIndex {
     pub url: String,
 }
 
+/// Asset index (`indexes/<id>.json`). The map key is the asset name, not its hash.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AssetIndexFile {
+    pub objects: HashMap<String, AssetObject>,
+    /// Set for pre-1.7 indexes, which mirror assets into `assets/resources`.
+    #[serde(rename = "map_to_resources")]
+    pub map_to_resources: bool,
+    /// Set for pre-1.7 indexes, which mirror assets into `assets/virtual/<id>`.
+    #[serde(rename = "virtual")]
+    pub is_virtual: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssetObject {
+    pub hash: String,
+    pub size: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownloadInfo {

@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod client;
 pub mod curseforge;
+pub mod download;
 pub mod forge;
 pub mod minecraft;
 pub mod runtime;
@@ -22,6 +23,8 @@ pub enum ApiError {
     Status(reqwest::StatusCode, String),
     #[error("failed to parse response: {0}")]
     Parse(#[from] serde_json::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("SHA1 mismatch: expected {expected}, got {actual}")]
     Sha1Mismatch { expected: String, actual: String },
     #[error("resource not found: {0}")]

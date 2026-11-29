@@ -29,9 +29,10 @@ pub enum LaunchError {
 pub struct HostInfo {
     /// Minecraft OS name: `osx` / `windows` / `linux`.
     pub os_name: &'static str,
-    /// OS version string matched against `os.version` patterns.
+    /// Operating system version, in the form the manifest's `os.version`
+    /// patterns are written for.
     pub os_version: String,
-    /// `x64` / `x86`.
+    /// CPU architecture: `amd64` / `aarch64` / `x86`.
     pub os_arch: &'static str,
 }
 
@@ -45,12 +46,15 @@ impl HostInfo {
             } else {
                 "linux"
             },
-            os_version: sysinfo::System::os_version().unwrap_or_default(),
-
-            os_arch: if cfg!(target_pointer_width = "64") {
-                "x64"
-            } else {
+            os_version: os_version(),
+            os_arch: if cfg!(target_arch = "x86_64") {
+                "amd64"
+            } else if cfg!(target_arch = "aarch64") {
+                "aarch64"
+            } else if cfg!(target_arch = "x86") {
                 "x86"
+            } else {
+                std::env::consts::ARCH
             },
         }
     }
@@ -63,6 +67,75 @@ impl HostInfo {
             os_arch,
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn platform_os_version() -> String {
+    std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist")
+        .map(|plist| parse_plist_product_version(&plist).unwrap_or_default())
+        .unwrap_or_default()
+}
+
+/// Reads `ProductVersion` out of a property list's top-level dict.
+#[cfg(target_os = "macos")]
+fn parse_plist_product_version(plist: &str) -> Option<String> {
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    let mut reader = Reader::from_str(plist);
+    reader.config_mut().trim_text(true);
+
+    let mut tag = String::new();
+    // A `<key>ProductVersion</key>` is followed by its `<string>` value.
+    let mut expecting_value = false;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(event)) => {
+                event.local_name().as_ref().clone_into(&mut tag);
+            }
+            Ok(Event::Text(text)) => {
+                let text = text.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                match tag.as_str() {
+                    "key" if text.trim() == "ProductVersion" => expecting_value = true,
+                    "string" if expecting_value => return Some(text.trim().to_owned()),
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn platform_os_version() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // FFI: the single `unsafe` call is documented below.
+fn platform_os_version() -> String {
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a live stack value whose size field is set as the API
+    // requires; the call writes only into it.
+    let status = unsafe { RtlGetVersion(&raw mut info) };
+    if status != 0 {
+        return String::new();
+    }
+    format!("{}.{}", info.dwMajorVersion, info.dwMinorVersion)
+}
+
+fn os_version() -> String {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(platform_os_version).clone()
 }
 
 /// Inputs required to launch a game.
@@ -466,7 +539,76 @@ mod tests {
     use super::*;
 
     fn host() -> HostInfo {
-        HostInfo::new("osx", "15.2.0", "x64")
+        HostInfo::new("osx", "15.2.0", "amd64")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_the_product_version_from_the_plist() {
+        let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>BuildID</key>
+	<string>04E08ABC</string>
+	<key>ProductBuildVersion</key>
+	<string>26B131</string>
+	<key>ProductVersion</key>
+	<string>27.2.1</string>
+	<key>iOSSupportVersion</key>
+	<string>27.2</string>
+</dict>
+</plist>"#;
+        assert_eq!(
+            parse_plist_product_version(plist).as_deref(),
+            Some("27.2.1")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn similar_plist_keys_are_not_mistaken_for_the_version() {
+        let plist = r"<plist><dict>
+	<key>ProductUserVisibleVersion</key>
+	<string>99.9.9</string>
+	<key>ProductVersion</key>
+	<string>27.2.1</string>
+</dict></plist>";
+        assert_eq!(
+            parse_plist_product_version(plist).as_deref(),
+            Some("27.2.1"),
+            "the exact key wins over the lookalike"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_plist_without_the_key_yields_nothing() {
+        let plist = r"<plist><dict><key>ProductName</key><string>macOS</string></dict></plist>";
+        assert_eq!(parse_plist_product_version(plist), None);
+    }
+
+    #[test]
+    fn os_version_is_stable_across_calls() {
+        let first = HostInfo::detect();
+        let second = HostInfo::detect();
+        assert_eq!(first.os_version, second.os_version);
+        assert_eq!(first.os_arch, second.os_arch);
+    }
+
+    #[test]
+    fn host_info_matches_the_jvm_spelling() {
+        let host = HostInfo::detect();
+        assert!(
+            ["osx", "windows", "linux"].contains(&host.os_name),
+            "unexpected os_name {}",
+            host.os_name
+        );
+        assert!(!host.os_version.is_empty(), "os_version must be detected");
+        assert!(
+            ["amd64", "aarch64", "x86"].contains(&host.os_arch),
+            "os_arch uses the JVM spelling, got {}",
+            host.os_arch
+        );
     }
 
     #[test]

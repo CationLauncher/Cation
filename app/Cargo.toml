@@ -19,6 +19,7 @@ cation-core = { path = "../core" }
 smol.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+jiff.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
 

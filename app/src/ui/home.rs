@@ -1,4 +1,4 @@
-//! Home view.
+//! Home tab.
 //!
 //! Provides Java / instance / account selection, offline username input, login and
 //! launch controls, and the device code and profile display.
@@ -10,7 +10,6 @@ use cation_core::models::{MinecraftProfile, UserType};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,61 +21,9 @@ use cation_core::launcher::{
 };
 use cation_core::net::auth::{self, LoginState};
 
-/// Opens the centered 960x540 main window.
-pub fn open_home_window(cx: &mut App) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(960.), px(540.)), cx)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Cation Launcher".into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| HomeView::new(window, cx))
-    })
-    .expect("failed to open window");
-}
+use super::shared::{LoadState, SelectItem};
 
-/// Async load state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-enum LoadState {
-    #[default]
-    Idle,
-    Loading,
-    Loaded,
-    Failed(String),
-}
-
-/// Select item with a display label separate from its value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectItem {
-    pub value: String,
-    pub display: String,
-}
-
-impl SelectItem {
-    pub fn new(value: impl Into<String>, display: impl Into<String>) -> Self {
-        Self {
-            value: value.into(),
-            display: display.into(),
-        }
-    }
-}
-
-impl SearchableListItem for SelectItem {
-    type Value = String;
-
-    fn title(&self) -> SharedString {
-        self.display.clone().into()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.value
-    }
-}
-
-/// Main view state. Async results call `cx.notify()` after updating.
+/// Home view state. Async results call `cx.notify()` after updating.
 pub struct HomeView {
     config: AppConfig,
 
@@ -103,23 +50,11 @@ pub struct HomeView {
 }
 
 impl HomeView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppConfig::load();
-
+    pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Build the instance list up front.
         let root = config.minecraft_path.clone().unwrap_or_else(minecraft_path);
         let instances = discover_instances(&root);
-        let instance_items: Vec<SelectItem> = instances
-            .iter()
-            .map(|path| {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                SelectItem::new(path.display().to_string(), name)
-            })
-            .collect();
+        let instance_items = instance_items(&instances);
 
         let java_state = cx.new(|cx| SelectState::new(Vec::<SelectItem>::new(), None, window, cx));
         let instance_state =
@@ -142,11 +77,6 @@ impl HomeView {
         });
 
         let mut subscriptions = Vec::new();
-        // Follow the system light/dark appearance, including runtime changes.
-        Theme::change(ThemeMode::from(window.appearance()), None, cx);
-        subscriptions.push(window.observe_window_appearance(|window, cx| {
-            Theme::change(ThemeMode::from(window.appearance()), None, cx);
-        }));
         subscriptions.push(cx.subscribe_in(
             &username_state,
             window,
@@ -191,6 +121,37 @@ impl HomeView {
         };
         view.start_java_probe(window, cx);
         view
+    }
+
+    /// Re-scans the game directory, keeping the current selection when it still
+    /// exists. Called when the download tab may have installed a version.
+    pub fn reload_instances(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self
+            .config
+            .minecraft_path
+            .clone()
+            .unwrap_or_else(minecraft_path);
+        let instances = discover_instances(&root);
+        if instances == self.game_instances {
+            return;
+        }
+        let previous = self
+            .instance_state
+            .read(cx)
+            .selected_value()
+            .cloned()
+            .unwrap_or_default();
+        let items = instance_items(&instances);
+        let selected = instances
+            .iter()
+            .position(|path| path.display().to_string() == previous)
+            .or(if instances.is_empty() { None } else { Some(0) });
+        self.game_instances = instances;
+        self.instance_state.update(cx, |state, cx| {
+            state.set_items(items, window, cx);
+            state.set_selected_index(selected.map(IndexPath::new), window, cx);
+        });
+        cx.notify();
     }
 
     /// Java detection runs off the UI thread.
@@ -384,6 +345,21 @@ impl HomeView {
     }
 }
 
+/// Select items for the discovered instances, labelled by directory name.
+fn instance_items(instances: &[PathBuf]) -> Vec<SelectItem> {
+    instances
+        .iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            SelectItem::new(path.display().to_string(), name)
+        })
+        .collect()
+}
+
 impl Render for HomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Device code and profile name are shown separately.
@@ -414,7 +390,6 @@ impl Render for HomeView {
             .p_4()
             .gap_3()
             .items_start()
-            .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             // Select / Input render a `size_full()` outer element; wrapping each
             // in a fixed-height div keeps them from sharing the column height.
@@ -453,9 +428,6 @@ impl Render for HomeView {
                 if !ms_code.is_empty() {
                     row = row.child(Label::new(ms_code));
                 }
-                if !profile_name.is_empty() {
-                    row = row.child(Label::new(profile_name));
-                }
                 // Manual fallback if the browser did not open.
                 if let Some(uri) = device_uri {
                     row = row.child(
@@ -475,5 +447,8 @@ impl Render for HomeView {
                 ),
             )
             .when(!status.is_empty(), |this| this.child(Label::new(status)))
+            .when(!profile_name.is_empty(), |this| {
+                this.child(Label::new(format!("Logged in as {profile_name}")))
+            })
     }
 }
