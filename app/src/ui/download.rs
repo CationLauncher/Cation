@@ -17,7 +17,7 @@ use gpui_kit::*;
 
 use cation_core::config::AppConfig;
 use cation_core::launcher::{
-    HostInfo, InstallProgress, InstallStage, install_remote, is_installed, minecraft_path,
+    HostInfo, InstallProgress, InstallStage, install_remote, minecraft_path,
 };
 use cation_core::net::minecraft::version_manifest;
 use cation_core::net::runtime;
@@ -30,8 +30,6 @@ pub struct VersionRow {
     pub id: String,
     pub kind: VersionKind,
     pub released: String,
-    /// Whether the version is already fully installed.
-    pub installed: bool,
 }
 
 /// Version kind, refined from the manifest `type` where that is too coarse.
@@ -243,17 +241,6 @@ impl VersionList {
             .or((!self.visible.is_empty()).then_some(0));
     }
 
-    /// Re-reads which versions are on disk, rebuilding the visible rows.
-    ///
-    /// Only `all` is probed; `apply` then derives `visible` from it, so each
-    /// version costs one stat rather than two.
-    fn refresh_installed(&mut self, game_dir: &std::path::Path) {
-        for row in &mut self.all {
-            row.installed = is_installed(game_dir, &row.id);
-        }
-        self.apply();
-    }
-
     fn selected_row(&self) -> Option<&VersionRow> {
         self.selected.and_then(|ix| self.visible.get(ix))
     }
@@ -309,13 +296,6 @@ impl ListDelegate for VersionList {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .when(row.installed, |this| {
-                                    this.child(
-                                        Label::new("Installed")
-                                            .text_xs()
-                                            .text_color(cx.theme().success),
-                                    )
-                                })
                                 .child(Tag::new().child(Label::new(row.kind.label()).text_xs()))
                                 .child(
                                     Label::new(row.released.clone())
@@ -471,11 +451,10 @@ impl DownloadView {
         view
     }
 
-    /// Loads the manifest and marks what is already installed.
+    /// Loads the version manifest.
     pub fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.load = LoadState::Loading;
         cx.notify();
-        let game_dir = self.game_dir.clone();
         self.reload_task = cx.spawn_in(window, async move |this, cx| {
             let result = runtime::run(async move {
                 let manifest = version_manifest().await?;
@@ -483,7 +462,6 @@ impl DownloadView {
                     .versions
                     .iter()
                     .map(|info| VersionRow {
-                        installed: is_installed(&game_dir, &info.id),
                         id: info.id.clone(),
                         kind: VersionKind::classify(&info.id, &info.kind, &info.release_time),
                         released: info.release_time.strftime("%Y-%m-%d").to_string(),
@@ -513,22 +491,12 @@ impl DownloadView {
         });
     }
 
-    /// Re-checks which versions are on disk, keeping the list and filter.
-    ///
-    /// Falls back to a full load while the manifest is unavailable.
-    pub fn refresh_installed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reloads the manifest when the list is not ready yet.
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let loaded = self.list.read(cx).delegate().all.is_empty();
         if !matches!(self.load, LoadState::Loaded) || loaded {
             self.reload(window, cx);
-            return;
         }
-        let game_dir = self.game_dir.clone();
-        self.list.update(cx, |state, cx| {
-            state.delegate_mut().refresh_installed(&game_dir);
-            let selected = state.delegate().selected.map(IndexPath::new);
-            state.set_selected_index(selected, window, cx);
-            cx.notify();
-        });
     }
 
     fn install(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -552,12 +520,7 @@ impl DownloadView {
 
         self.install_task = cx.spawn_in(window, async move |this, cx| {
             let (sender, receiver) = smol::channel::unbounded::<InstallProgress>();
-            let install = install_remote(
-                game_dir.clone(),
-                id.clone(),
-                HostInfo::detect(),
-                Some(sender),
-            );
+            let install = install_remote(game_dir, id.clone(), HostInfo::detect(), Some(sender));
             let progress = async {
                 let mut rate = Rate::default();
                 let mut stage = InstallStage::Version;
@@ -591,7 +554,6 @@ impl DownloadView {
                         Ok(_) => {
                             this.status = Status::Done { id: id.clone() };
                             this.list.update(cx, |state, cx| {
-                                state.delegate_mut().refresh_installed(&game_dir);
                                 let selected = state.delegate().selected.map(IndexPath::new);
                                 state.set_selected_index(selected, window, cx);
                                 cx.notify();
@@ -792,21 +754,20 @@ mod tests {
         format_speed, remaining,
     };
 
-    fn version(id: &str, kind: VersionKind, installed: bool) -> VersionRow {
+    fn version(id: &str, kind: VersionKind) -> VersionRow {
         VersionRow {
             id: id.to_owned(),
             kind,
             released: "2024-01-01".to_owned(),
-            installed,
         }
     }
 
     fn sample() -> Vec<VersionRow> {
         vec![
-            version("1.21.4", VersionKind::Release, false),
-            version("24w44a", VersionKind::Snapshot, false),
-            version("b1.7.3", VersionKind::OldBeta, false),
-            version("a1.2.6", VersionKind::OldAlpha, false),
+            version("1.21.4", VersionKind::Release),
+            version("24w44a", VersionKind::Snapshot),
+            version("b1.7.3", VersionKind::OldBeta),
+            version("a1.2.6", VersionKind::OldAlpha),
         ]
     }
 
@@ -1007,32 +968,6 @@ mod tests {
 
         list.set_filter(Filter::default());
         assert_eq!(list.visible.len(), 4, "All keeps every version");
-    }
-
-    #[test]
-    fn installed_versions_stay_listed() {
-        let mut list = VersionList::new();
-        list.set_rows(sample());
-        list.refresh_installed(std::path::Path::new("/nonexistent"));
-        assert_eq!(list.visible.len(), 4, "the flag does not filter rows");
-        assert!(list.visible.iter().all(|row| !row.installed));
-    }
-
-    #[test]
-    fn refreshing_installed_keeps_the_filter_and_selection() {
-        let mut list = VersionList::new();
-        list.set_rows(sample());
-        list.set_filter(Filter {
-            channel: Channel::Snapshot,
-        });
-        list.selected = Some(0);
-        list.refresh_installed(std::path::Path::new("/nonexistent"));
-        assert_eq!(ids(&list), ["24w44a"], "the channel still applies");
-        assert_eq!(
-            list.selected_row().map(|row| row.id.as_str()),
-            Some("24w44a"),
-            "the selection survives the rebuild"
-        );
     }
 
     #[test]

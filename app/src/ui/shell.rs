@@ -77,7 +77,7 @@ impl ShellView {
                 .update(cx, |view, cx| view.reload_instances(window, cx)),
             TabKind::Download => self
                 .download
-                .update(cx, |view, cx| view.refresh_installed(window, cx)),
+                .update(cx, |view, cx| view.refresh(window, cx)),
         }
         cx.notify();
     }
