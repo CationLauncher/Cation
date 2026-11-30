@@ -72,21 +72,9 @@ pub fn validate_name(root: &Path, from: &str, to: &str) -> Result<(), RenameErro
 
 /// Whether two paths refer to the same directory entry.
 fn same_object(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) else {
-            return false;
-        };
-        a.volume_serial_number() == b.volume_serial_number() && a.file_index() == b.file_index()
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let (Ok(a), Ok(b)) = (a.metadata(), b.metadata()) else {
-            return false;
-        };
-        a.dev() == b.dev() && a.ino() == b.ino()
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
