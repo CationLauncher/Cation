@@ -184,7 +184,9 @@ pub fn read_client(instance: &Path) -> Result<(PathBuf, Client), LaunchError> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| LaunchError::Io(std::io::Error::other("invalid instance path")))?;
     let json_path = instance.join(format!("{name}.json"));
-    let client: Client = serde_json::from_slice(&std::fs::read(&json_path)?)?;
+    let mut client: Client = serde_json::from_slice(&std::fs::read(&json_path)?)?;
+    // The directory name is the instance identity; the JSON id is only a label.
+    name.clone_into(&mut client.id);
     Ok((json_path, client))
 }
 
@@ -267,7 +269,10 @@ pub fn launch_variables(
     let mut values = HashMap::new();
     values.insert("auth_player_name", request.username.to_owned());
     values.insert("version_name", client.id.clone());
-    values.insert("game_directory", quote(&game_dir.display().to_string()));
+    values.insert(
+        "game_directory",
+        quote(&request.instance.display().to_string()),
+    );
     values.insert(
         "game_assets",
         quote(
@@ -530,7 +535,7 @@ pub fn launch(
     let executable = request.java_bin.join(game_executable());
     let child = smol::process::Command::new(executable)
         .args(&args)
-        .current_dir(game_dir)
+        .current_dir(request.instance)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()?;
@@ -543,6 +548,26 @@ mod tests {
 
     fn host() -> HostInfo {
         HostInfo::new("osx", "15.2.0", "amd64")
+    }
+
+    #[test]
+    fn read_client_uses_directory_name_as_id() {
+        let root = std::env::temp_dir().join(format!("cation-read-client-{}", std::process::id()));
+        let instance = root.join("MyPack");
+        std::fs::create_dir_all(&instance).unwrap();
+        std::fs::write(
+            instance.join("MyPack.json"),
+            r#"{"id":"1.21","mainClass":"Main"}"#,
+        )
+        .unwrap();
+
+        let (_, client) = read_client(&instance).unwrap();
+        assert_eq!(client.id, "MyPack");
+        let classpath = generate_classpath(&root, &client, &host()).unwrap();
+        assert!(classpath.contains("MyPack"));
+        assert!(!classpath.contains("1.21"));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -772,6 +797,6 @@ mod tests {
         assert!(args.iter().any(|a| a.starts_with("-Djava.library.path=")));
         assert!(args.contains(&"-Xmx1024M".to_owned()));
         assert!(args.contains(&"Alex".to_owned()));
-        assert!(args.contains(&"/mc".to_owned()));
+        assert!(args.contains(&"/mc/versions/1.6.1".to_owned()));
     }
 }
