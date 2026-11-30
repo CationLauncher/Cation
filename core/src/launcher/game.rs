@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::{LAUNCHER_NAME, LAUNCHER_VERSION};
+use crate::launcher::instance::ensure_work_dirs;
 use crate::models::UserType;
 use crate::models::minecraft::{Argument, Client, Rule};
 use thiserror::Error;
@@ -530,6 +531,7 @@ pub fn launch(
 ) -> Result<smol::process::Child, LaunchError> {
     let (_, client) = read_client(request.instance)?;
     let game_dir = request.game_dir();
+    ensure_work_dirs(request.instance)?;
     prepare_natives(&game_dir, &client, host)?;
     let args = build_arguments(request, &client, host)?;
     let executable = request.java_bin.join(game_executable());

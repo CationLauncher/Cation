@@ -12,4 +12,7 @@ pub use game::{
     split_command_line,
 };
 pub use install::{InstallError, InstallOutcome, InstallProgress, InstallStage, install_remote};
-pub use instance::{discover_instances, is_installed, minecraft_path};
+pub use instance::{
+    InstanceHealth, InstanceInfo, discover_instances, ensure_work_dirs, instance_size,
+    is_installed, list_instances, minecraft_path,
+};
