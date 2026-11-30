@@ -2,6 +2,7 @@
 
 mod download;
 mod home;
+mod instances;
 mod shared;
 mod shell;
 

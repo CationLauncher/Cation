@@ -5,9 +5,11 @@ use gpui_kit::component::*;
 use gpui_kit::*;
 
 use cation_core::config::AppConfig;
+use cation_core::launcher::minecraft_path;
 
 use super::download::DownloadView;
 use super::home::HomeView;
+use super::instances::InstancesView;
 use super::shared::RunRegistry;
 
 /// Opens the centered 960x540 main window.
@@ -31,14 +33,20 @@ pub fn open_home_window(cx: &mut App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabKind {
     Home,
+    Instances,
     Download,
 }
 
-const TABS: &[(TabKind, &str)] = &[(TabKind::Home, "Home"), (TabKind::Download, "Download")];
+const TABS: &[(TabKind, &str)] = &[
+    (TabKind::Home, "Home"),
+    (TabKind::Instances, "Instances"),
+    (TabKind::Download, "Download"),
+];
 
 pub struct ShellView {
     active: TabKind,
     home: Entity<HomeView>,
+    instances: Entity<InstancesView>,
     download: Entity<DownloadView>,
     _subscriptions: Vec<Subscription>,
 }
@@ -46,7 +54,9 @@ pub struct ShellView {
 impl ShellView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
+        let game_dir = config.minecraft_path.clone().unwrap_or_else(minecraft_path);
         let home = cx.new(|cx| HomeView::new(config.clone(), window, cx));
+        let instances = cx.new(|cx| InstancesView::new(game_dir, window, cx));
         let download = cx.new(|cx| DownloadView::new(&config, window, cx));
 
         let mut subscriptions = Vec::new();
@@ -59,6 +69,7 @@ impl ShellView {
         Self {
             active: TabKind::Home,
             home,
+            instances,
             download,
             _subscriptions: subscriptions,
         }
@@ -75,6 +86,9 @@ impl ShellView {
             TabKind::Home => self
                 .home
                 .update(cx, |view, cx| view.reload_instances(window, cx)),
+            TabKind::Instances => self
+                .instances
+                .update(cx, |view, cx| view.reload(window, cx)),
             TabKind::Download => self
                 .download
                 .update(cx, |view, cx| view.refresh(window, cx)),
@@ -117,6 +131,7 @@ impl Render for ShellView {
             )
             .child(div().flex_1().min_h_0().w_full().child(match self.active {
                 TabKind::Home => self.home.clone().into_any_element(),
+                TabKind::Instances => self.instances.clone().into_any_element(),
                 TabKind::Download => self.download.clone().into_any_element(),
             }))
     }
