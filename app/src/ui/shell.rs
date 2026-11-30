@@ -8,9 +8,11 @@ use cation_core::config::AppConfig;
 
 use super::download::DownloadView;
 use super::home::HomeView;
+use super::shared::RunRegistry;
 
 /// Opens the centered 960x540 main window.
 pub fn open_home_window(cx: &mut App) {
+    cx.set_global(RunRegistry::default());
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(960.), px(540.)), cx)),
         titlebar: Some(TitlebarOptions {

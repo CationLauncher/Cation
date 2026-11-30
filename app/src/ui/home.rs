@@ -21,7 +21,7 @@ use cation_core::launcher::{
 };
 use cation_core::net::auth::{self, LoginState};
 
-use super::shared::{LoadState, SelectItem};
+use super::shared::{LoadState, RunRegistry, SelectItem};
 
 /// Home view state. Async results call `cx.notify()` after updating.
 pub struct HomeView {
@@ -278,6 +278,12 @@ impl HomeView {
             cx.notify();
             return;
         };
+        let run_registry = cx.global::<RunRegistry>().clone();
+        if run_registry.is_running(&instance) {
+            self.launch_state = LoadState::Failed("This instance is already running".to_owned());
+            cx.notify();
+            return;
+        }
         let profile = match &self.login_state {
             LoginState::Succeeded { profile } => Some(profile.clone()),
             _ => None,
@@ -314,9 +320,10 @@ impl HomeView {
                         access_token: &access_token,
                         max_memory_mb,
                     };
-                    launch_game(&request, &HostInfo::detect())
-                        .map(|_| ())
-                        .map_err(|err| err.to_string())
+                    let child = launch_game(&request, &HostInfo::detect())
+                        .map_err(|err| err.to_string())?;
+                    run_registry.register(instance, child);
+                    Ok(())
                 })
                 .await;
             let _ = cx.update(|_, app| {
