@@ -6,8 +6,6 @@
 
 #![allow(unsafe_code)]
 
-use std::path::Path;
-
 use cation_core::java::install_component;
 use cation_core::launcher::HostInfo;
 use cation_core::net::client;
@@ -180,6 +178,7 @@ async fn installs_and_decodes_compressed_bodies() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
         let bin = install_root.join(format!("{}bin/java", root_prefix()));
         assert_eq!(std::fs::read(&bin).unwrap(), JAVA_BIN);
         let mode = std::fs::metadata(&bin).unwrap().permissions().mode();

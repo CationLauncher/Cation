@@ -196,7 +196,7 @@ fn unchanged(local: &Local, file: &RuntimeFile) -> bool {
                 .as_ref()
                 .and_then(|downloads| downloads.raw.as_ref());
             expected.is_some_and(|info| info.sha1.eq_ignore_ascii_case(sha1))
-                && *executable == file.executable
+                && executable_matches(*executable, file.executable)
         }
         _ => false,
     }
@@ -295,13 +295,30 @@ fn is_executable(metadata: &std::fs::Metadata) -> bool {
     metadata.permissions().mode() & 0o111 != 0
 }
 
+/// Windows has no execute bit, so the attribute is always absent.
 #[cfg(not(unix))]
 fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether the execute bit still matches the manifest.
+///
+/// Windows has no execute bit, so the attribute never counts as changed there.
+#[cfg(unix)]
+fn executable_matches(local: bool, expected: bool) -> bool {
+    local == expected
+}
+
+#[cfg(not(unix))]
+fn executable_matches(_local: bool, _expected: bool) -> bool {
     true
 }
 
-/// Sets the execute bit on every executable entry.
+/// Sets the execute bit on every executable entry, reporting whether any
+/// permission actually changed.
+#[cfg(unix)]
 fn set_executables(install_root: &Path, manifest: &RuntimeManifest) -> std::io::Result<bool> {
+    use std::os::unix::fs::PermissionsExt as _;
     let mut changed = false;
     for (path, file) in &manifest.files {
         if !file.is_file() || !file.executable {
@@ -310,22 +327,23 @@ fn set_executables(install_root: &Path, manifest: &RuntimeManifest) -> std::io::
         let Some(target) = safe_destination(install_root, path) else {
             continue;
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let Ok(metadata) = std::fs::metadata(&target) else {
-                continue;
-            };
-            let mode = metadata.permissions().mode();
-            if mode & 0o111 == 0 {
-                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode | 0o555))?;
-                changed = true;
-            }
+        let Ok(metadata) = std::fs::metadata(&target) else {
+            continue;
+        };
+        let mode = metadata.permissions().mode();
+        if mode & 0o111 == 0 {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode | 0o555))?;
+            changed = true;
         }
-        #[cfg(not(unix))]
-        let _ = target;
     }
     Ok(changed)
+}
+
+/// Windows has no execute bit, so nothing is ever changed.
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn set_executables(_install_root: &Path, _manifest: &RuntimeManifest) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Replaces `path` with a symlink to `target`, keeping the target relative.
@@ -575,10 +593,15 @@ mod tests {
             executable: true,
         };
         assert!(unchanged(&local, &file_entry("abc", true)));
-        assert!(!unchanged(&local, &file_entry("abc", false)));
         assert!(!unchanged(&local, &file_entry("def", true)));
         // Case is not significant in a hex digest.
         assert!(unchanged(&local, &file_entry("ABC", true)));
+        // The execute bit only counts on a host that has it.
+        assert_eq!(
+            !unchanged(&local, &file_entry("abc", false)),
+            cfg!(unix),
+            "only a host with the bit treats it as a change"
+        );
     }
 
     #[test]
