@@ -148,12 +148,13 @@ async fn install_into(
     for dir in dirs {
         std::fs::create_dir_all(dir)?;
     }
+    let outcome = jobs::run(jobs, CONCURRENCY, on_progress).await?;
+    // A link is copied on a platform without symlinks, so its target has to be
+    // on disk first.
     let links_written = !links.is_empty();
     for (path, target) in links {
         create_link(&path, &target)?;
     }
-
-    let outcome = jobs::run(jobs, CONCURRENCY, on_progress).await?;
     let permissions_changed = set_executables(install_root, manifest)?;
     let untouched = outcome.files == 0 && !links_written && !permissions_changed;
     if !untouched {
@@ -348,7 +349,7 @@ fn set_executables(_install_root: &Path, _manifest: &RuntimeManifest) -> std::io
 
 /// Replaces `path` with a symlink to `target`, keeping the target relative.
 fn create_link(path: &Path, target: &str) -> std::io::Result<()> {
-    if resolve_link_target(path, target).is_none() {
+    if !target_stays_inside(path, target) {
         return Err(std::io::Error::other(format!(
             "unsafe link target: {target}"
         )));
@@ -383,31 +384,40 @@ fn clear_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Resolves a symlink target against the link's parent, rejecting escapes.
-fn resolve_link_target(path: &Path, target: &str) -> Option<String> {
-    let parent = path.parent()?;
-    let resolved = parent.join(target);
-    let normalized = normalize(&resolved)?;
-    Some(normalized)
+/// Whether `target`, resolved against the link's parent, stays inside the
+/// tree it was written for.
+fn target_stays_inside(path: &Path, target: &str) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    stays_inside(&parent.join(target))
 }
 
-fn normalize(path: &Path) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
+/// Whether `..` never climbs above the path's own root.
+fn stays_inside(path: &Path) -> bool {
+    // A root marker counts as one entry and is never popped, whether it is a
+    // Windows drive prefix or a leading separator.
+    let mut depth = 0_usize;
+    let mut rooted = false;
     for component in path.components() {
         match component {
-            Component::RootDir => parts.push(String::new()),
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            Component::ParentDir => {
-                if parts.len() <= 1 {
-                    return None;
+            Component::Prefix(_) | Component::RootDir => {
+                if !rooted {
+                    rooted = true;
+                    depth += 1;
                 }
-                parts.pop();
+            }
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                if depth <= usize::from(rooted) {
+                    return false;
+                }
+                depth -= 1;
             }
             Component::CurDir => {}
-            Component::Prefix(_) => return None,
         }
     }
-    Some(parts.join("/"))
+    true
 }
 
 /// Rejects absolute paths and `..`, keeping every write inside the root.
@@ -579,11 +589,21 @@ mod tests {
     #[test]
     fn a_link_that_climbs_out_of_the_root_is_refused() {
         let path = Path::new("/rt/legal/a/b.md");
-        assert_eq!(
-            resolve_link_target(path, "../c.md").as_deref(),
-            Some("/rt/legal/c.md")
-        );
-        assert!(resolve_link_target(Path::new("/rt/a"), "../../x").is_none());
+        assert!(target_stays_inside(path, "../c.md"));
+        assert!(target_stays_inside(path, "../../legal.md"));
+        // Two levels up reaches the root, a third climbs above it.
+        assert!(!target_stays_inside(Path::new("/rt/a"), "../../x"));
+    }
+
+    /// A drive letter is the root marker on Windows, so a target may not climb
+    /// above it. Only this platform produces the prefix component.
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_letter_roots_the_path() {
+        let path = Path::new(r"C:\rt\legal\a\b.md");
+        assert!(target_stays_inside(path, "../c.md"));
+        assert!(target_stays_inside(path, "../../legal.md"));
+        assert!(!target_stays_inside(Path::new(r"C:\rt\legal"), "../../x"));
     }
 
     #[test]
