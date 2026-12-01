@@ -170,8 +170,7 @@ async fn a_large_file_is_fetched_in_ranges() {
     download::download(
         &server.uri(),
         &path,
-        &sha1_hex(&data),
-        data.len() as u64,
+        &download::Object::raw(sha1_hex(&data), data.len() as u64),
         &Arc::new(Semaphore::new(8)),
         &on_bytes,
     )
@@ -221,7 +220,14 @@ async fn one_slot_serves_four_files_in_turn() {
         tasks.push(tokio::spawn(async move {
             // `dir` stays alive until this download is done with the path.
             let _dir = dir;
-            download::download(&url, &path, &hash, size, &budget, &noop()).await
+            download::download(
+                &url,
+                &path,
+                &download::Object::raw(&hash, size),
+                &budget,
+                &noop(),
+            )
+            .await
         }));
     }
     for task in tasks {
@@ -246,7 +252,14 @@ async fn an_empty_budget_holds_the_download() {
     let hash = sha1_hex(&data);
     let size = data.len() as u64;
     let worker = tokio::spawn(async move {
-        download::download(&url, &download_path, &hash, size, &budget, &noop()).await
+        download::download(
+            &url,
+            &download_path,
+            &download::Object::raw(&hash, size),
+            &budget,
+            &noop(),
+        )
+        .await
     });
 
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -273,8 +286,7 @@ async fn a_server_that_ignores_ranges_still_serves_the_file() {
     download::download(
         &server.uri(),
         &path,
-        &sha1_hex(&data),
-        data.len() as u64,
+        &download::Object::raw(sha1_hex(&data), data.len() as u64),
         &Arc::new(Semaphore::new(4)),
         &noop(),
     )
@@ -305,8 +317,7 @@ async fn a_mislabelled_piece_is_refused() {
     let err = download::download(
         &server.uri(),
         &path,
-        &sha1_hex(&data),
-        data.len() as u64,
+        &download::Object::raw(sha1_hex(&data), data.len() as u64),
         &Arc::new(Semaphore::new(4)),
         &noop(),
     )
@@ -334,8 +345,7 @@ async fn a_checksum_failure_leaves_nothing_behind() {
     let err = download::download(
         &server.uri(),
         &path,
-        &sha1_hex(b"something else"),
-        data.len() as u64,
+        &download::Object::raw(sha1_hex(b"something else"), data.len() as u64),
         &Arc::new(Semaphore::new(4)),
         &noop(),
     )

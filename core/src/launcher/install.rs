@@ -344,7 +344,8 @@ async fn run_jobs(
             Arc::new(move |bytes| progress.update(index, bytes))
         };
         queue.spawn(async move {
-            download::download(&job.url, &job.path, &job.sha1, job.size, &budget, &on_bytes)
+            let object = download::Object::raw(job.sha1, job.size);
+            download::download(&job.url, &job.path, &object, &budget, &on_bytes)
                 .await
                 .map(|()| job.size)
         });

@@ -26,6 +26,7 @@ trash.workspace = true
 smol.workspace = true
 zip.workspace = true
 regex.workspace = true
+lzma-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg.workspace = true
@@ -34,6 +35,7 @@ windows-sys.workspace = true
 [dev-dependencies]
 futures-lite.workspace = true
 wiremock.workspace = true
+lzma-rs.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 sha1.workspace = true

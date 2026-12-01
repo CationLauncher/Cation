@@ -60,6 +60,35 @@ pub async fn fetch(url: &str, sha1: &str) -> Result<Vec<u8>> {
 /// not counted twice.
 pub type OnBytes = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// A downloadable body, plus the digest of its decoded content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    pub sha1: String,
+    pub size: u64,
+    /// Digest of the decoded file; `None` when the body is the file.
+    pub decoded_sha1: Option<String>,
+}
+
+impl Object {
+    /// A body that is the file.
+    pub fn raw(sha1: impl Into<String>, size: u64) -> Self {
+        Self {
+            sha1: sha1.into(),
+            size,
+            decoded_sha1: None,
+        }
+    }
+
+    /// A compressed body.
+    pub fn compressed(sha1: impl Into<String>, size: u64, decoded_sha1: impl Into<String>) -> Self {
+        Self {
+            sha1: sha1.into(),
+            size,
+            decoded_sha1: Some(decoded_sha1.into()),
+        }
+    }
+}
+
 /// Streams a URL into `path`, verifying its SHA1, retrying transient failures.
 ///
 /// The body lands in a sibling `.part` file first, so an interrupted run never
@@ -68,8 +97,7 @@ pub type OnBytes = Arc<dyn Fn(u64) + Send + Sync>;
 pub async fn download(
     url: &str,
     path: &Path,
-    sha1: &str,
-    size: u64,
+    object: &Object,
     budget: &Arc<Semaphore>,
     on_bytes: &OnBytes,
 ) -> Result<()> {
@@ -77,7 +105,7 @@ pub async fn download(
     let mut delay = BACKOFF;
     let mut attempt = 1;
     loop {
-        match download_once(url, path, size, budget, on_bytes).await {
+        match download_once(url, &part, object, budget, on_bytes).await {
             Ok(()) => break,
             Err(err) if attempt < ATTEMPTS && is_retryable(&err) => {
                 tracing::warn!("download of {url} failed (attempt {attempt}): {err}");
@@ -93,12 +121,51 @@ pub async fn download(
         }
     }
 
-    if let Err(err) = verify(&part, sha1) {
+    if let Err(err) = verify(&part, &object.sha1) {
         let _ = std::fs::remove_file(&part);
         return Err(err);
     }
+    // A compressed body is checked twice: once as downloaded, once decoded,
+    // so a corrupt stream cannot pass as a truncated file.
+    if let Some(expected) = &object.decoded_sha1 {
+        let decoded = decode_lzma(&part, path).await?;
+        let _ = std::fs::remove_file(&part);
+        if !decoded.eq_ignore_ascii_case(expected) {
+            let _ = std::fs::remove_file(path);
+            return Err(ApiError::Sha1Mismatch {
+                expected: expected.clone(),
+                actual: decoded,
+            });
+        }
+        return Ok(());
+    }
     std::fs::rename(&part, path)?;
     Ok(())
+}
+
+/// Unpacks `source` into `destination`, returning the decoded digest.
+async fn decode_lzma(source: &Path, destination: &Path) -> Result<String> {
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    smol::unblock(move || {
+        let mut input = std::io::BufReader::new(std::fs::File::open(&source)?);
+        let mut output = std::fs::File::create(&destination)?;
+        lzma_rs::lzma_decompress(&mut input, &mut output)
+            .map_err(|err| ApiError::Other(format!("lzma decode failed: {err}")))?;
+        output.flush()?;
+        let mut file = std::fs::File::open(&destination)?;
+        let mut hasher = Sha1::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(hex(&hasher.finalize()))
+    })
+    .await
 }
 
 /// Whether a retry could plausibly succeed; a bad checksum or a 404 will not
@@ -114,21 +181,21 @@ fn is_retryable(err: &ApiError) -> bool {
 
 async fn download_once(
     url: &str,
-    path: &Path,
-    size: u64,
+    part: &Path,
+    object: &Object,
     budget: &Arc<Semaphore>,
     on_bytes: &OnBytes,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = part.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let part = part_path(path);
+    let size = object.size;
     // Large files spread over whatever connections the budget has free; a
     // small one takes a single slot of its own.
     let mut whole = None;
     let mut ranged = false;
     if size >= 2 * MIN_PIECE {
-        match segments(url, &part, size, budget, on_bytes).await? {
+        match segments(url, part, size, budget, on_bytes).await? {
             Split::Ranged => ranged = true,
             Split::Whole(body) => whole = Some(body),
         }
@@ -138,7 +205,7 @@ async fn download_once(
             .acquire_owned()
             .await
             .map_err(|_| ApiError::Other("download budget closed".to_owned()))?;
-        let result = stream(url, &part, size, on_bytes, whole).await;
+        let result = stream(url, part, size, on_bytes, whole).await;
         drop(permit);
         result?;
     }

@@ -226,8 +226,7 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     download::download(
         &format!("{url}/honoured"),
         &split,
-        &sha1_hex(&honoured),
-        honoured.len() as u64,
+        &download::Object::raw(sha1_hex(&honoured), honoured.len() as u64),
         &budget,
         &noop(),
     )
@@ -250,8 +249,7 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     download::download(
         &format!("{url}/ignored"),
         &ignored,
-        &sha1_hex(&whole),
-        whole.len() as u64,
+        &download::Object::raw(sha1_hex(&whole), whole.len() as u64),
         &budget,
         &noop(),
     )
@@ -275,8 +273,7 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     download::download(
         &format!("{url}/flaky"),
         &flaky,
-        &sha1_hex(&honoured),
-        honoured.len() as u64,
+        &download::Object::raw(sha1_hex(&honoured), honoured.len() as u64),
         &Arc::new(Semaphore::new(1)),
         &on_bytes,
     )

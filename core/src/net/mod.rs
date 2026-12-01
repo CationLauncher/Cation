@@ -7,6 +7,8 @@ pub mod client;
 pub mod curseforge;
 pub mod download;
 pub mod forge;
+pub mod java_runtime;
+pub mod jobs;
 pub mod minecraft;
 pub mod runtime;
 

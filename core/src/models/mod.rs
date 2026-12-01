@@ -6,6 +6,7 @@
 //! - Xbox Live → `PascalCase` (`xui` / `uhs` overridden)
 
 pub mod curseforge;
+pub mod java_runtime;
 pub mod minecraft;
 
 use serde::{Deserialize, Serialize};
