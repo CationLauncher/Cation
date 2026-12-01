@@ -8,10 +8,6 @@ default-members = ["app"]
 debug = 1
 split-debuginfo = "unpacked"
 
-[profile.dbg]
-inherits = "dev"
-debug = 2
-
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
@@ -73,7 +69,6 @@ disallowed_methods = "deny"
 gpui-pre = { opt-level = 3 }
 gpui-pre-platform = { opt-level = 3 }
 gpui-pre-sum-tree = { opt-level = 3 }
-gpui-pre-reqwest = { opt-level = 3 }
 gpui-pre-http-client = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 gpui-base = { opt-level = 3 }
