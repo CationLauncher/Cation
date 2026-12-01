@@ -84,5 +84,8 @@ ttf-parser = { opt-level = 3 }
 resvg = { opt-level = 3 }
 smol = { opt-level = 3 }
 
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = "symbols"
