@@ -153,7 +153,7 @@ async fn install_into(
     // on disk first.
     let links_written = !links.is_empty();
     for (path, target) in links {
-        create_link(&path, &target)?;
+        create_link(install_root, &path, &target)?;
     }
     let permissions_changed = set_executables(install_root, manifest)?;
     let untouched = outcome.files == 0 && !links_written && !permissions_changed;
@@ -348,8 +348,8 @@ fn set_executables(_install_root: &Path, _manifest: &RuntimeManifest) -> std::io
 }
 
 /// Replaces `path` with a symlink to `target`, keeping the target relative.
-fn create_link(path: &Path, target: &str) -> std::io::Result<()> {
-    if !target_stays_inside(path, target) {
+fn create_link(root: &Path, path: &Path, target: &str) -> std::io::Result<()> {
+    if !target_stays_inside(root, path, target) {
         return Err(std::io::Error::other(format!(
             "unsafe link target: {target}"
         )));
@@ -384,40 +384,52 @@ fn clear_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether `target`, resolved against the link's parent, stays inside the
-/// tree it was written for.
-fn target_stays_inside(path: &Path, target: &str) -> bool {
+/// Whether `target`, resolved against the link's parent, stays inside `root`.
+fn target_stays_inside(root: &Path, path: &Path, target: &str) -> bool {
+    // A relative target is what the manifest carries; an absolute one would
+    // step outside the tree by definition.
+    if Path::new(target).is_absolute() {
+        return false;
+    }
     let Some(parent) = path.parent() else {
         return false;
     };
-    stays_inside(&parent.join(target))
+    resolve(&parent.join(target)).starts_with(resolve(root))
 }
 
-/// Whether `..` never climbs above the path's own root.
-fn stays_inside(path: &Path) -> bool {
-    // A root marker counts as one entry and is never popped, whether it is a
-    // Windows drive prefix or a leading separator.
-    let mut depth = 0_usize;
-    let mut rooted = false;
+/// Resolves `.` and `..` without touching the disk.
+fn resolve(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component> = Vec::new();
     for component in path.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir => {
-                if !rooted {
-                    rooted = true;
-                    depth += 1;
+            // A prefix replaces whatever came before it.
+            Component::Prefix(_) => {
+                parts.clear();
+                parts.push(component);
+            }
+            // A root keeps the prefix it belongs to and drops the rest.
+            Component::RootDir => {
+                let keep = usize::from(matches!(parts.first(), Some(Component::Prefix(_))));
+                parts.truncate(keep);
+                if keep == 0 {
+                    parts.push(component);
                 }
             }
-            Component::Normal(_) => depth += 1,
-            Component::ParentDir => {
-                if depth <= usize::from(rooted) {
-                    return false;
-                }
-                depth -= 1;
-            }
+            Component::Normal(_) => parts.push(component),
             Component::CurDir => {}
+            // A root has nothing above it, so `..` stops there.
+            Component::ParentDir => {
+                if let Some(Component::Normal(_)) = parts.last() {
+                    parts.pop();
+                }
+            }
         }
     }
-    true
+    let mut resolved = PathBuf::new();
+    for part in &parts {
+        resolved.push(part.as_os_str());
+    }
+    resolved
 }
 
 /// Rejects absolute paths and `..`, keeping every write inside the root.
@@ -587,23 +599,64 @@ mod tests {
     }
 
     #[test]
-    fn a_link_that_climbs_out_of_the_root_is_refused() {
-        let path = Path::new("/rt/legal/a/b.md");
-        assert!(target_stays_inside(path, "../c.md"));
-        assert!(target_stays_inside(path, "../../legal.md"));
-        // Two levels up reaches the root, a third climbs above it.
-        assert!(!target_stays_inside(Path::new("/rt/a"), "../../x"));
+    fn a_link_target_must_stay_under_the_install_root() {
+        let root = Path::new("/mc/runtime/jre/linux/jre");
+        let link = Path::new("/mc/runtime/jre/linux/jre/legal/a/copy.txt");
+        // Within the tree, at any depth.
+        assert!(target_stays_inside(root, link, "../../shared.txt"));
+        assert!(target_stays_inside(root, link, "../../legal/other.txt"));
+        // Climbing above the install root is refused, even though the result
+        // is still a valid path on disk.
+        assert!(!target_stays_inside(root, link, "../../../../../../tmp"));
+        assert!(!target_stays_inside(root, link, "../../../../.."));
+        // An absolute target is never inside.
+        assert!(!target_stays_inside(root, link, "/etc/passwd"));
     }
 
-    /// A drive letter is the root marker on Windows, so a target may not climb
+    #[test]
+    fn resolve_drops_dots_and_stops_at_the_root() {
+        assert_eq!(resolve(Path::new("/a/b/../c")), Path::new("/a/c"));
+        assert_eq!(resolve(Path::new("/a/./b")), Path::new("/a/b"));
+        assert_eq!(resolve(Path::new("/a/../..")), Path::new("/"));
+        assert_eq!(resolve(Path::new("/a/b/c/../../d")), Path::new("/a/d"));
+    }
+
+    /// A drive letter is the root marker on Windows, so a path cannot climb
     /// above it. Only this platform produces the prefix component.
     #[test]
     #[cfg(windows)]
     fn a_drive_letter_roots_the_path() {
-        let path = Path::new(r"C:\rt\legal\a\b.md");
-        assert!(target_stays_inside(path, "../c.md"));
-        assert!(target_stays_inside(path, "../../legal.md"));
-        assert!(!target_stays_inside(Path::new(r"C:\rt\legal"), "../../x"));
+        assert_eq!(
+            resolve(Path::new(r"C:\a\b\..\c")),
+            Path::new(r"C:\a\c"),
+            "the drive survives a root component"
+        );
+        assert_eq!(resolve(Path::new(r"C:\a\..\..")), Path::new(r"C:\"));
+
+        let root = Path::new(r"C:\mc\runtime\jre\linux\jre");
+        let link = Path::new(r"C:\mc\runtime\jre\linux\jre\legal\a\copy.txt");
+        assert!(target_stays_inside(root, link, "../../shared.txt"));
+        assert!(!target_stays_inside(root, link, "../../../../../../tmp"));
+        assert!(!target_stays_inside(root, link, r"\etc\passwd"));
+        // Another drive is never inside, however the segments line up.
+        assert!(!target_stays_inside(
+            Path::new(r"D:\mc\runtime\jre\linux\jre"),
+            link,
+            "../../shared.txt"
+        ));
+    }
+
+    #[test]
+    fn a_link_target_is_judged_against_its_own_root() {
+        // The same target is fine under one root and escapes another.
+        let link = Path::new("/a/b/legal/c.txt");
+        assert!(target_stays_inside(Path::new("/a/b"), link, "../d.txt"));
+        assert!(target_stays_inside(Path::new("/a"), link, "../d.txt"));
+        assert!(!target_stays_inside(
+            Path::new("/a/b/legal"),
+            link,
+            "../d.txt"
+        ));
     }
 
     #[test]

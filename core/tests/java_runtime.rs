@@ -96,7 +96,7 @@ fn manifest_body() -> serde_json::Value {
                     "raw": { "sha1": sha1_hex(LINK_TARGET), "size": LINK_TARGET.len(), "url": format!("/objects/{}", sha1_hex(LINK_TARGET)) }
                 }
             },
-            format!("{prefix}legal/copy.txt"): { "type": "link", "target": "../../shared.txt" }
+            format!("{prefix}legal/copy.txt"): { "type": "link", "target": "../shared.txt" }
         }
     })
 }
@@ -194,9 +194,16 @@ async fn installs_and_decodes_compressed_bodies() {
         );
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
-            Path::new("../../shared.txt")
+            Path::new("../shared.txt")
         );
     }
+
+    // A link has to reach the file it names, on every platform.
+    let link = install_root.join(format!("{}legal/copy.txt", root_prefix()));
+    assert_eq!(
+        std::fs::read(&link).expect("the link resolves to its target"),
+        LINK_TARGET
+    );
 
     let cache = install_root.parent().unwrap().join("test-runtime.sha1");
     let text = std::fs::read_to_string(&cache).unwrap();
