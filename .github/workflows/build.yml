@@ -2,6 +2,7 @@ name: Build
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -15,8 +16,29 @@ env:
   CATION_CURSEFORGE_API_KEY: ${{ secrets.CATION_CURSEFORGE_API_KEY }}
 
 jobs:
-  build:
-    name: Build and test (${{ matrix.os }})
+  # Cheap and platform-independent; fails fast before anything expensive runs.
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Every OS: platform-gated code only compiles under its own target.
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    needs: [lint]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -29,9 +51,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.0"
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Keep PR noise out of main's cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         if: runner.os == 'Linux'
@@ -40,18 +65,47 @@ jobs:
           sudo apt-get install -y \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: cargo-deny
-        if: runner.os == 'Linux'
-        uses: EmbarkStudios/cargo-deny-action@v2
-
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Build
-        run: cargo build --workspace --locked
+  # Collapses the matrices of the jobs above into a single dependency.
+  ready:
+    name: Ready to test
+    needs: [lint, clippy]
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 0
 
-      - name: Test
+  test:
+    name: Test (${{ matrix.os }})
+    needs: [ready]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
+
+      # Linking the test binaries covers what `cargo build` did.
+      - name: Compile tests
+        run: cargo test --workspace --locked --no-run
+
+      - name: Run tests
         run: cargo test --workspace --locked
