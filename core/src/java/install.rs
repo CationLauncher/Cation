@@ -407,13 +407,12 @@ fn resolve(path: &Path) -> PathBuf {
                 parts.clear();
                 parts.push(component);
             }
-            // A root keeps the prefix it belongs to and drops the rest.
+            // A root keeps the prefix it belongs to and drops the rest. The
+            // separator stays, or the rebuilt path would be drive-relative.
             Component::RootDir => {
                 let keep = usize::from(matches!(parts.first(), Some(Component::Prefix(_))));
                 parts.truncate(keep);
-                if keep == 0 {
-                    parts.push(component);
-                }
+                parts.push(component);
             }
             Component::Normal(_) => parts.push(component),
             Component::CurDir => {}
