@@ -187,6 +187,7 @@ fn set_executable_from_zip(path: &Path, mode: Option<u32>) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
 fn set_executable_from_zip(_path: &Path, _mode: Option<u32>) -> io::Result<()> {
     Ok(())
 }
