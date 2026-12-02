@@ -248,8 +248,25 @@ fn other_host() -> HostInfo {
 }
 
 /// A third host, so this listing cannot be answered by another test's mock.
+///
+/// `install` rebuilds the runtime folder from the host it is given, so the
+/// host only has to differ from the other two; it never has to match this
+/// machine.
 fn unsafe_host() -> HostInfo {
-    HostInfo::new("linux", "6.8.0", "amd64")
+    if cfg!(target_os = "linux") {
+        HostInfo::new("osx", "15.2.0", "amd64")
+    } else {
+        HostInfo::new("linux", "6.8.0", "amd64")
+    }
+}
+
+/// What Foojay calls the OS of [`unsafe_host`].
+fn unsafe_foojay_os() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "macos"
+    } else {
+        "linux"
+    }
 }
 
 /// Platform key of [`unsafe_host`].
@@ -432,7 +449,7 @@ async fn an_unsafe_archive_name_writes_nothing() {
     Mock::given(method("GET"))
         .and(path("/disco/v3.0/packages"))
         .and(query_param("distribution", "zulu"))
-        .and(query_param("operating_system", "linux"))
+        .and(query_param("operating_system", unsafe_foojay_os()))
         .and(query_param("architecture", "x64"))
         .respond_with(ResponseTemplate::new(200).set_body_json(listing_body("escape", bytes)))
         .mount(server)
