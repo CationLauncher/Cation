@@ -1,6 +1,8 @@
 //! Java version parsing and vendor/arch mapping.
 
 use std::cmp::Ordering;
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -14,6 +16,11 @@ pub enum VersionError {
 pub struct Version(Vec<u32>);
 
 impl Version {
+    /// First segment, the Java feature release.
+    pub fn major(&self) -> u32 {
+        self.0.first().copied().unwrap_or(0)
+    }
+
     pub fn parse(input: &str) -> Result<Self, VersionError> {
         let mut normalized = input.to_owned();
         if let Some(rest) = normalized.strip_prefix("1.") {
@@ -102,11 +109,13 @@ impl JavaArch {
     }
 }
 
+/// A JVM found by probing `java -XshowSettings:properties`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JavaVersion {
     pub version: Version,
     pub version_raw: String,
-    pub path: std::path::PathBuf,
+    /// `bin` directory holding the executable.
+    pub path: PathBuf,
     pub vendor: JavaVendor,
     pub vendor_raw: String,
     pub arch: JavaArch,
@@ -116,7 +125,7 @@ pub struct JavaVersion {
 impl JavaVersion {
     pub fn new(
         version: &str,
-        path: std::path::PathBuf,
+        path: PathBuf,
         vendor: &str,
         arch: &str,
     ) -> Result<Self, VersionError> {

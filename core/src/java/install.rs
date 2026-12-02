@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use thiserror::Error;
 
-use crate::launcher::HostInfo;
+use crate::launcher::{HostInfo, InstallProgress, InstallStage};
 use crate::models::java_runtime::{RuntimeFile, RuntimeManifest};
 use crate::net::ApiError;
 use crate::net::download::Object;
@@ -45,6 +46,36 @@ pub struct JavaOutcome {
 enum Local {
     File { sha1: String, executable: bool },
     Link { target: String },
+}
+
+/// Installs `component` under the game directory's runtime folder.
+///
+/// The returned future is executor-agnostic; the work runs on the network
+/// runtime.
+pub async fn install_with_progress(
+    game_dir: &Path,
+    component: &str,
+    host: &HostInfo,
+    progress: Option<smol::channel::Sender<InstallProgress>>,
+) -> Result<JavaOutcome, JavaInstallError> {
+    let on_progress: Option<OnProgress> = progress.map(|sender| {
+        let sender = Arc::new(sender);
+        let on_progress: OnProgress = Arc::new(move |done, total| {
+            let _ = sender.try_send(InstallProgress {
+                stage: InstallStage::Runtime,
+                done,
+                total,
+            });
+        });
+        on_progress
+    });
+    install_component(
+        &crate::java::managed::runtime_root(game_dir),
+        component,
+        host,
+        on_progress,
+    )
+    .await
 }
 
 /// Installs `component` for `platform` under `root`.

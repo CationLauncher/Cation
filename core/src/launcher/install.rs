@@ -48,6 +48,8 @@ pub enum InstallStage {
     Version,
     Libraries,
     Assets,
+    /// A Java runtime, which has no sub-stages of its own.
+    Runtime,
     Done,
 }
 
@@ -57,6 +59,7 @@ impl InstallStage {
             Self::Version => "Downloading version",
             Self::Libraries => "Downloading libraries",
             Self::Assets => "Downloading assets",
+            Self::Runtime => "Downloading runtime",
             Self::Done => "Installed",
         }
     }

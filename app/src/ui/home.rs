@@ -15,13 +15,13 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use cation_core::java::JavaVersion;
+use cation_core::java::JavaInstallation;
 use cation_core::launcher::{
     HostInfo, LaunchRequest, discover_instances, launch as launch_game, minecraft_path,
 };
 use cation_core::net::auth::{self, LoginState};
 
-use super::shared::{LoadState, RunRegistry, SelectItem};
+use super::shared::{JavaRevision, LoadState, RunRegistry, SelectItem};
 
 /// Home view state. Async results call `cx.notify()` after updating.
 pub struct HomeView {
@@ -32,7 +32,7 @@ pub struct HomeView {
     user_type_state: Entity<SelectState<Vec<SelectItem>>>,
     username_state: Entity<InputState>,
 
-    java_versions: Vec<JavaVersion>,
+    java_versions: Vec<JavaInstallation>,
     game_instances: Vec<PathBuf>,
     user_type: UserType,
     username: String,
@@ -42,6 +42,8 @@ pub struct HomeView {
     launch_state: LoadState,
     /// Device-code verification URL already opened in the browser.
     opened_device_uri: Option<String>,
+    /// Revision the Java list was detected at.
+    java_revision: u32,
 
     _subscriptions: Vec<Subscription>,
     java_task: Task<()>,
@@ -114,6 +116,7 @@ impl HomeView {
             java_load: LoadState::Loading,
             launch_state: LoadState::Idle,
             opened_device_uri: None,
+            java_revision: cx.global::<JavaRevision>().get(),
             _subscriptions: subscriptions,
             java_task: Task::ready(()),
             login_task: Task::ready(()),
@@ -154,37 +157,64 @@ impl HomeView {
         cx.notify();
     }
 
+    /// Probes again when a runtime was installed or removed elsewhere.
+    pub fn refresh_java(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.java_revision == cx.global::<JavaRevision>().get() {
+            return;
+        }
+        self.start_java_probe(window, cx);
+    }
+
     /// Java detection runs off the UI thread.
     fn start_java_probe(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.java_revision = cx.global::<JavaRevision>().get();
+        let root = self
+            .config
+            .minecraft_path
+            .clone()
+            .unwrap_or_else(minecraft_path);
         self.java_task = cx.spawn_in(window, async move |this, cx| {
-            let versions = cation_core::java::java_list().await;
+            let scan = cation_core::java::java_list(&root).await;
+            let unavailable = scan.is_unavailable();
+            let failed = scan.failed;
+            let versions = scan.installations;
             let items: Vec<SelectItem> = versions
                 .iter()
-                .map(|java| SelectItem::new(java.path.display().to_string(), java.to_string()))
+                .map(|java| {
+                    SelectItem::new(
+                        java.java_bin().display().to_string(),
+                        format!("{} · {}", java.version, java.kind()),
+                    )
+                })
                 .collect();
             let has_versions = !versions.is_empty();
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
                     this.java_state.update(cx, |state, cx| {
                         state.set_items(items, window, cx);
-                        // Select the highest Java version.
-                        if has_versions {
+                        // A runtime that vanished took its selection with it,
+                        // so the fallback belongs after `set_items`.
+                        if has_versions && state.selected_index(cx).is_none() {
                             state.set_selected_index(Some(IndexPath::default()), window, cx);
                         }
                     });
                     this.java_versions = versions;
-                    this.java_load = LoadState::Loaded;
+                    this.java_load = if unavailable {
+                        LoadState::Failed(format!("{failed} probes failed"))
+                    } else {
+                        LoadState::Loaded
+                    };
                     cx.notify();
                 });
             });
         });
     }
 
-    fn selected_java(&self, cx: &App) -> Option<&JavaVersion> {
+    fn selected_java(&self, cx: &App) -> Option<&JavaInstallation> {
         let path = self.java_state.read(cx).selected_value()?.clone();
         self.java_versions
             .iter()
-            .find(|java| java.path.display().to_string() == path)
+            .find(|java| java.java_bin().display().to_string() == path)
     }
 
     fn selected_instance(&self, cx: &App) -> Option<&PathBuf> {
@@ -312,7 +342,7 @@ impl HomeView {
                 .background_spawn(async move {
                     let request = LaunchRequest {
                         instance: &instance,
-                        java_bin: &java.path,
+                        java_bin: java.java_bin(),
                         game_dir: game_dir.as_deref(),
                         username: &username,
                         user_type,

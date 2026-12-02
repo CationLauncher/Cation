@@ -61,7 +61,10 @@ pub async fn component_manifest(entry: &DownloadInfo) -> Result<RuntimeManifest>
     .await
 }
 
-/// The first candidate platform the index carries `component` for.
+/// The first candidate platform the index publishes `component` for.
+///
+/// A platform that names the component without any build is skipped, so the
+/// next one still gets a chance.
 pub fn platform_for(
     index: &RuntimeIndex,
     component: &str,
@@ -72,7 +75,8 @@ pub fn platform_for(
         .find(|platform| {
             index
                 .get(*platform)
-                .is_some_and(|c| c.contains_key(component))
+                .and_then(|components| components.get(component))
+                .is_some_and(|candidates| !candidates.is_empty())
         })
 }
 
@@ -103,7 +107,10 @@ mod tests {
 
     fn index_with(platform: &str, component: &str) -> RuntimeIndex {
         let mut candidates = std::collections::HashMap::new();
-        candidates.insert(component.to_owned(), Vec::new());
+        candidates.insert(
+            component.to_owned(),
+            vec![crate::models::java_runtime::RuntimeCandidate::default()],
+        );
         let mut components = std::collections::HashMap::new();
         components.insert(platform.to_owned(), candidates);
         components
@@ -122,6 +129,23 @@ mod tests {
             platform_for(&index, "java-runtime-delta", &host),
             Some("mac-os-arm64")
         );
+    }
+
+    #[test]
+    fn an_empty_candidate_list_falls_through_to_the_next_platform() {
+        let host = HostInfo::new("osx", "15.2.0", "aarch64");
+        // Declared for arm64 but published only for x64.
+        let mut native = std::collections::HashMap::new();
+        native.insert("jre-legacy".to_owned(), Vec::new());
+        let mut x64 = std::collections::HashMap::new();
+        x64.insert(
+            "jre-legacy".to_owned(),
+            vec![crate::models::java_runtime::RuntimeCandidate::default()],
+        );
+        let mut index = RuntimeIndex::default();
+        index.insert("mac-os-arm64".to_owned(), native);
+        index.insert("mac-os".to_owned(), x64);
+        assert_eq!(platform_for(&index, "jre-legacy", &host), Some("mac-os"));
     }
 
     #[test]
