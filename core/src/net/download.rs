@@ -13,8 +13,11 @@ use tokio::task::JoinSet;
 
 use crate::net::{ApiError, Result, client};
 
-/// Attempts per file before giving up.
+/// Attempts per file before giving up, once every piece has had its own.
 const ATTEMPTS: u32 = 3;
+
+/// Attempts per piece before the failure is handed to the file-level retry.
+const PIECE_ATTEMPTS: u32 = 3;
 
 /// First backoff delay, doubled per attempt.
 const BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
@@ -172,7 +175,10 @@ async fn decode_lzma(source: &Path, destination: &Path) -> Result<String> {
 /// change.
 fn is_retryable(err: &ApiError) -> bool {
     match err {
-        ApiError::Http(err) => err.is_timeout() || err.is_connect() || err.is_request(),
+        // A connection that drops mid-body surfaces as a body error.
+        ApiError::Http(err) => {
+            err.is_timeout() || err.is_connect() || err.is_request() || err.is_body()
+        }
         ApiError::Status(status, _) => status.is_server_error() || *status == 429,
         ApiError::Io(_) => true,
         _ => false,
@@ -478,6 +484,10 @@ async fn segments(
 }
 
 /// Downloads the piece this connection claimed, following splits of it.
+///
+/// A failure costs this piece its own retries, not the whole file: a wide
+/// download runs hundreds of pieces, so one flaky connection would otherwise
+/// throw away everything already on disk.
 async fn piece(
     url: &str,
     file: &std::fs::File,
@@ -487,77 +497,138 @@ async fn piece(
     let Some(index) = claim(&mut lock(segments)) else {
         return Ok(());
     };
+    let mut delay = BACKOFF;
+    let mut failures = 0;
     loop {
         let (pos, end) = bounds(segments, index);
         if pos >= end {
             return Ok(());
         }
-        let clients = client::get();
-        let response = clients
-            .minecraft
-            .get(clients.url(url))
-            .header(RANGE, format!("bytes={pos}-{}", end - 1))
-            // Compressed bytes have their own offsets and would land wrong.
-            .header(ACCEPT_ENCODING, "identity")
-            .send()
-            .await?;
-        let mut response = client::check_status(response).await?;
-        // A plain body carries no offset, so it cannot fill a piece; it can
-        // still be streamed over one connection.
-        if response.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(PieceError::Unsupported(Box::new(response)));
-        }
-        // The bytes land at `pos`, so the server must confirm the range. A
-        // shorter one than asked for is allowed.
-        let content_range = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_content_range)
-            .ok_or_else(|| {
-                PieceError::Api(ApiError::Other(format!(
-                    "{url} sent no usable Content-Range for bytes={pos}-{}",
-                    end - 1
-                )))
-            })?;
-        if content_range.start != pos || content_range.end >= end {
-            return Err(PieceError::Api(ApiError::Other(format!(
-                "{url} answered bytes {}-{} for a request of bytes={pos}-{}",
-                content_range.start,
-                content_range.end,
-                end - 1
-            ))));
-        }
-
-        let mut received = 0;
-        loop {
-            // The piece may have been cut down since the request.
-            let (pos, end) = bounds(segments, index);
-            if pos >= end {
-                return Ok(());
+        // Bytes arriving mean the connection works, so its budget resets and
+        // the next round continues from where this one stopped.
+        let failure = match fetch_piece(url, file, segments, index, on_bytes).await {
+            Ok(received) if received > 0 => {
+                failures = 0;
+                delay = BACKOFF;
+                continue;
             }
-            let Some(chunk) = response.chunk().await? else {
-                break;
-            };
-            let room = usize::try_from(end - pos).unwrap_or(usize::MAX);
-            let chunk = &chunk[..chunk.len().min(room)];
-            write_at(file, chunk, pos)?;
-            received += chunk.len();
-            let written = {
-                let mut segments = lock(segments);
-                segments[index].pos = pos + chunk.len() as u64;
-                segments.iter().map(Segment::written).sum()
-            };
-            on_bytes(written);
-        }
-        // A body cut short is worth another request from where it stopped.
-        if received == 0 {
-            return Err(PieceError::Api(ApiError::Io(std::io::Error::new(
+            Ok(_) => ApiError::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
-                format!("{url} stopped before byte {end}"),
-            ))));
+                format!("{url} closed before byte {end}"),
+            )),
+            Err(PieceError::Unsupported(body)) => return Err(PieceError::Unsupported(body)),
+            Err(PieceError::Api(err)) if !is_retryable(&err) => {
+                return Err(PieceError::Api(err));
+            }
+            Err(PieceError::Api(err)) => err,
+        };
+        failures += 1;
+        tracing::warn!("piece of {url} at {pos} failed (attempt {failures}): {failure}");
+        // The cause goes up as it is, so a file-level retry and the message
+        // the user sees both describe what actually went wrong.
+        if failures >= PIECE_ATTEMPTS {
+            return Err(PieceError::Api(failure));
+        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+    }
+}
+
+/// Asks for the piece's next stretch and writes the bytes as they arrive.
+///
+/// Returns how many bytes landed, which is zero when the connection ended
+/// without delivering any.
+async fn fetch_piece(
+    url: &str,
+    file: &std::fs::File,
+    segments: &Mutex<Vec<Segment>>,
+    index: usize,
+    on_bytes: &OnBytes,
+) -> Result<u64, PieceError> {
+    let (pos, end) = bounds(segments, index);
+    let clients = client::get();
+    let response = clients
+        .minecraft
+        .get(clients.url(url))
+        .header(RANGE, format!("bytes={pos}-{}", end - 1))
+        // Compressed bytes have their own offsets and would land wrong.
+        .header(ACCEPT_ENCODING, "identity")
+        .send()
+        .await?;
+    let mut response = client::check_status(response).await?;
+    // A plain body carries no offset, so it cannot fill a piece; it can
+    // still be streamed over one connection.
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(PieceError::Unsupported(Box::new(response)));
+    }
+    // The bytes land at `pos`, so the server must confirm the range. A
+    // shorter one than asked for is allowed.
+    let content_range = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| {
+            PieceError::Api(ApiError::Other(format!(
+                "{url} sent no usable Content-Range for bytes={pos}-{}",
+                end - 1
+            )))
+        })?;
+    if content_range.start != pos || content_range.end >= end {
+        return Err(PieceError::Api(ApiError::Other(format!(
+            "{url} answered bytes {}-{} for a request of bytes={pos}-{}",
+            content_range.start,
+            content_range.end,
+            end - 1
+        ))));
+    }
+
+    let mut received = 0;
+    loop {
+        let (pos, end) = bounds(segments, index);
+        if pos >= end {
+            return Ok(received);
+        }
+        let Some(chunk) = response.chunk().await? else {
+            return Ok(received);
+        };
+        match write_chunk(file, segments, index, &chunk)? {
+            Some((here, total)) => {
+                received += here;
+                on_bytes(total);
+            }
+            None => return Ok(received),
         }
     }
+}
+
+/// Writes one chunk into its piece, clipped to the piece's current end.
+///
+/// The end is read again here because the piece can be split while the chunk
+/// is in flight; writing past the new end would leave those bytes counted
+/// twice, once here and once by the piece that took over.
+///
+/// Returns the bytes written and the new file total, or `None` when the piece
+/// has already been taken over and the chunk is worthless.
+fn write_chunk(
+    file: &std::fs::File,
+    segments: &Mutex<Vec<Segment>>,
+    index: usize,
+    chunk: &[u8],
+) -> std::io::Result<Option<(u64, u64)>> {
+    let (pos, end) = bounds(segments, index);
+    if pos >= end {
+        return Ok(None);
+    }
+    let room = usize::try_from(end - pos).unwrap_or(usize::MAX);
+    let chunk = &chunk[..chunk.len().min(room)];
+    write_at(file, chunk, pos)?;
+    let mut segments = lock(segments);
+    segments[index].pos = pos + chunk.len() as u64;
+    Ok(Some((
+        chunk.len() as u64,
+        segments.iter().map(Segment::written).sum(),
+    )))
 }
 
 #[cfg(unix)]
@@ -631,6 +702,46 @@ mod tests {
         assert!(is_current(&path, 3));
         assert!(!is_current(&path, 4));
         assert!(!is_current(&path.with_file_name("missing"), 3));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_chunk_stops_at_the_pieces_current_end() {
+        let path = std::env::temp_dir().join(format!("cation-chunk-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(64).unwrap();
+        // The piece was cut from 64 bytes down to 8 while its chunk was in
+        // flight, as happens when a slow connection is split.
+        let segments = Mutex::new(vec![segment(0, 8, true)]);
+
+        let written = write_chunk(&file, &segments, 0, &[7; 32]).unwrap();
+
+        assert_eq!(written, Some((8, 8)), "only the piece's own bytes count");
+        assert_eq!(lock(&segments)[0].pos, 8, "the piece stops at its end");
+        drop(file);
+        // Nothing past the new end was written either.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], &[7; 8], "the piece's bytes landed");
+        assert_eq!(
+            &bytes[8..],
+            &[0; 56],
+            "the next piece's bytes are untouched"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_chunk_for_a_finished_piece_is_dropped() {
+        let path = std::env::temp_dir().join(format!("cation-taken-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        // A split already moved this piece's end up to the byte it reached.
+        let segments = Mutex::new(vec![segment(8, 8, true)]);
+
+        assert_eq!(write_chunk(&file, &segments, 0, &[7; 4]).unwrap(), None);
+        drop(file);
+
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.iter().all(|byte| *byte == 0), "nothing was written");
         let _ = std::fs::remove_file(&path);
     }
 

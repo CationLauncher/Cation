@@ -7,7 +7,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cation_core::net::client;
@@ -72,15 +72,27 @@ fn recorder() -> (OnBytes, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 struct Ranged {
     data: Vec<u8>,
     requests: AtomicUsize,
+    /// Bytes served so far, which paces the injected failure.
+    served: AtomicU64,
     /// Claims the piece starts a byte early, like a buggy origin.
     skew: bool,
     /// Answers every request with the whole body, ignoring `Range`.
     ignores_range: bool,
+    /// Bytes served before one request answers 503, mimicking a connection
+    /// dropped mid-download. `u64::MAX` never fails.
+    fail_after: u64,
+    /// Set once the injected failure has been spent.
+    failed: AtomicBool,
 }
 
 impl Respond for Ranged {
     fn respond(&self, request: &Request) -> ResponseTemplate {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        // A dropped connection, once earlier pieces have landed on disk.
+        let served = self.served.load(Ordering::SeqCst);
+        if served >= self.fail_after && !self.failed.swap(true, Ordering::SeqCst) {
+            return ResponseTemplate::new(503);
+        }
         let range = request
             .headers
             .get("range")
@@ -94,6 +106,8 @@ impl Respond for Ranged {
         } else {
             start
         };
+        self.served
+            .fetch_add((end - start + 1) as u64, Ordering::SeqCst);
         ResponseTemplate::new(if range.is_some() { 206 } else { 200 })
             .insert_header(
                 "content-range",
@@ -116,12 +130,26 @@ async fn serve(data: Vec<u8>) -> (MockServer, Arc<Ranged>) {
 
 /// A `skew` origin mislabels pieces; `ignores_range` serves whole bodies.
 async fn serve_with(data: Vec<u8>, skew: bool, ignores_range: bool) -> (MockServer, Arc<Ranged>) {
+    serve_failing(data, skew, ignores_range, u64::MAX).await
+}
+
+/// Answers 503 once `fail_after` bytes have been served, dropping one
+/// connection's piece partway through the download.
+async fn serve_failing(
+    data: Vec<u8>,
+    skew: bool,
+    ignores_range: bool,
+    fail_after: u64,
+) -> (MockServer, Arc<Ranged>) {
     let server = MockServer::start().await;
     let responder = Arc::new(Ranged {
         data,
         requests: AtomicUsize::new(0),
         skew,
         ignores_range,
+        fail_after,
+        served: AtomicU64::new(0),
+        failed: AtomicBool::new(false),
     });
     let answering = Arc::clone(&responder);
     Mock::given(method("GET"))
@@ -331,6 +359,48 @@ async fn a_mislabelled_piece_is_refused() {
     assert!(
         !path.with_file_name("file.bin.part").exists(),
         "a failed download leaves no part file"
+    );
+}
+
+#[tokio::test]
+async fn one_failed_piece_does_not_restart_the_file() {
+    let _guard = serial().await;
+    let data = body(8 * 1024 * 1024);
+    // Wide budget, and the flaky answer lands only after most of the file is
+    // already on disk: a file-level retry would discard it and start over.
+    let (server, responder) = serve_failing(data.clone(), false, false, 6 * 1024 * 1024).await;
+    let dir = TempDir::new("cation-range", "one-failure");
+    let path = dir.file();
+    let (on_bytes, highest, regressions) = recorder();
+
+    download::download(
+        &server.uri(),
+        &path,
+        &download::Object::raw(sha1_hex(&data), data.len() as u64),
+        &Arc::new(Semaphore::new(8)),
+        &on_bytes,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        data,
+        "the file is complete despite the failed piece"
+    );
+    assert_eq!(
+        regressions.load(Ordering::SeqCst),
+        0,
+        "progress never went backwards, so the file was not restarted"
+    );
+    assert_eq!(
+        highest.load(Ordering::SeqCst),
+        data.len(),
+        "reports reach the size"
+    );
+    assert!(
+        responder.failed.load(Ordering::SeqCst),
+        "the injected failure landed, or this proves nothing"
     );
 }
 
