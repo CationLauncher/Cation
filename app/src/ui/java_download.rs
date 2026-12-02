@@ -1,5 +1,5 @@
-//! Java download tab: Mojang runtimes for this host, installed under the game
-//! directory's `runtime` folder.
+//! Java download tab: installable runtimes from the picked provider,
+//! installed under the game directory's `runtime` folder.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -10,48 +10,52 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use cation_core::java::{JavaComponent, available, install_with_progress, runtime_root};
-use cation_core::launcher::{HostInfo, InstallProgress};
+use cation_core::java::provider::{self, Offer, OfferList};
+use cation_core::java::runtime_root;
+use cation_core::launcher::{HostInfo, InstallProgress, InstallStage};
+use cation_core::net::jobs::OnProgress;
 
 use super::shared::{
-    JavaRevision, LoadState, Rate, format_remaining, format_size, format_speed, remaining,
+    JavaRevision, LoadState, Rate, SelectItem, format_remaining, format_size, format_speed,
+    remaining,
 };
 
 pub struct JavaDownloadView {
     game_dir: PathBuf,
     list: Entity<ListState<JavaDownloadList>>,
+    /// Providers, in display order.
+    provider_state: Entity<SelectState<Vec<SelectItem>>>,
+    provider: String,
     load: LoadState,
     status: Status,
     /// Revision the rows were loaded at.
     revision: u32,
+    /// Bumped per reload, so a slow listing cannot replace a newer one.
+    generation: u64,
     reload_task: Task<()>,
     install_task: Task<()>,
+    subscriptions: Vec<Subscription>,
 }
 
-/// One downloadable runtime with the label this view shows.
+/// One offer with the label this view shows.
 #[derive(Debug, Clone)]
 struct JavaRow {
-    component: JavaComponent,
+    offer: Offer,
     label: String,
 }
 
-/// A component made readable from the version it actually carries.
-fn label(component: &JavaComponent) -> String {
-    let Some(major) = component.major else {
-        return component.id.clone();
-    };
-    format!("Java {major}")
-}
-
-/// A snapshot channel publishes the same build as the release under a second
-/// name, so offering both would ask the user to pick between identical bytes.
-fn is_snapshot(component: &JavaComponent) -> bool {
-    component.id.ends_with("-snapshot")
+/// An offer made readable from the version it carries.
+fn label(offer: &Offer) -> String {
+    if offer.major == 0 {
+        return offer.id.clone();
+    }
+    format!("Java {}", offer.major)
 }
 
 struct JavaDownloadList {
@@ -76,32 +80,32 @@ impl JavaDownloadList {
         self.apply();
     }
 
-    /// Replaces one component's installed flag after an install.
+    /// Marks an offer installed after an install.
     fn set_installed(&mut self, id: &str) {
         for row in &mut self.all {
-            if row.component.id == id {
-                row.component.installed = true;
+            if row.offer.id == id {
+                row.offer.installed = true;
             }
         }
         self.apply();
     }
 
     fn apply(&mut self) {
-        let previous = self.selected_row().map(|row| row.component.id.clone());
+        let previous = self.selected_row().map(|row| row.offer.id.clone());
         let query = self.query.to_lowercase();
         self.visible = self
             .all
             .iter()
             .filter(|row| {
                 query.is_empty()
-                    || row.component.id.to_lowercase().contains(&query)
+                    || row.offer.id.to_lowercase().contains(&query)
                     || row.label.to_lowercase().contains(&query)
-                    || row.component.version.to_lowercase().contains(&query)
+                    || row.offer.version.to_lowercase().contains(&query)
             })
             .cloned()
             .collect();
         self.selected = previous
-            .and_then(|id| self.visible.iter().position(|row| row.component.id == id))
+            .and_then(|id| self.visible.iter().position(|row| row.offer.id == id))
             .or((!self.visible.is_empty()).then_some(0));
     }
 
@@ -147,9 +151,9 @@ impl ListDelegate for JavaDownloadList {
     ) -> Option<ListItem> {
         let row = self.visible.get(ix.row)?.clone();
         let selected = self.selected == Some(ix.row);
-        let component = &row.component;
+        let offer = &row.offer;
         Some(
-            ListItem::new(component.id.clone())
+            ListItem::new(offer.id.clone())
                 .selected(selected)
                 .accessibility_label(row.label.clone())
                 .child(
@@ -164,7 +168,7 @@ impl ListDelegate for JavaDownloadList {
                                 .gap_0p5()
                                 .child(Label::new(row.label.clone()).font_medium())
                                 .child(
-                                    Label::new(format!("{} · {}", component.id, component.version))
+                                    Label::new(format!("{} · {}", offer.id, offer.version))
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground),
                                 ),
@@ -173,11 +177,11 @@ impl ListDelegate for JavaDownloadList {
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Label::new(format_size(component.size))
+                                    Label::new(format_size(offer.size))
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground),
                                 )
-                                .when(component.installed, |this| {
+                                .when(offer.installed, |this| {
                                     this.child(
                                         Tag::new()
                                             .with_variant(TagVariant::Success)
@@ -234,55 +238,92 @@ impl JavaDownloadView {
     pub fn new(game_dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let list =
             cx.new(|cx| ListState::new(JavaDownloadList::new(), window, cx).searchable(true));
-        let view = Self {
+        let items: Vec<SelectItem> = provider::all()
+            .iter()
+            .map(|provider| SelectItem::new(provider.id(), provider.name()))
+            .collect();
+        let provider = provider::all()
+            .first()
+            .map(|provider| provider.id().to_owned())
+            .unwrap_or_default();
+        let provider_state =
+            cx.new(|cx| SelectState::new(items, Some(IndexPath::default()), window, cx));
+        let mut view = Self {
             game_dir,
             list,
+            provider_state,
+            provider,
             load: LoadState::Idle,
             status: Status::Idle,
             revision: cx.global::<JavaRevision>().get(),
+            generation: 0,
             reload_task: Task::ready(()),
             install_task: Task::ready(()),
+            subscriptions: Vec::new(),
         };
-        // The catalogue costs one request per component, so it is fetched when
-        // the tab is first opened rather than at startup.
+        // The list follows the picker, so this is the only reload trigger.
+        view.subscriptions.push(cx.subscribe_in(
+            &view.provider_state,
+            window,
+            |this, state, _event: &SelectEvent<Vec<SelectItem>>, window, cx| {
+                let picked = state.read(cx).selected_value().cloned();
+                let Some(picked) = picked else {
+                    return;
+                };
+                if this.provider == picked {
+                    return;
+                }
+                this.provider = picked;
+                this.status = Status::Idle;
+                this.reload(window, cx);
+            },
+        ));
+        // The catalogue costs one request per component, so it loads when the
+        // tab first opens.
         view
     }
 
-    /// Loads the component list published for this host.
+    /// Loads the runtimes the picked provider publishes for this host.
     pub fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.load = LoadState::Loading;
+        self.generation += 1;
+        let generation = self.generation;
         cx.notify();
         let game_dir = self.game_dir.clone();
+        let provider_id = self.provider.clone();
         self.reload_task = cx.spawn_in(window, async move |this, cx| {
-            let result = available(&game_dir, &HostInfo::detect()).await;
+            let listed = match provider::find(&provider_id) {
+                Some(provider) => provider.available(&game_dir, &HostInfo::detect()).await,
+                None => OfferList {
+                    offers: Vec::new(),
+                    failed: true,
+                },
+            };
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
-                    match result {
-                        Ok(catalog) if catalog.is_unavailable() => {
-                            this.load = LoadState::Failed(format!(
-                                "no runtime could be loaded ({} failed)",
-                                catalog.failed
-                            ));
-                        }
-                        Ok(catalog) => {
-                            let rows = catalog
-                                .components
-                                .into_iter()
-                                .filter(|component| !is_snapshot(component))
-                                .map(|component| JavaRow {
-                                    label: label(&component),
-                                    component,
-                                })
-                                .collect();
-                            this.list.update(cx, |state, cx| {
-                                state.delegate_mut().set_rows(rows);
-                                let selected = state.delegate().selected.map(IndexPath::new);
-                                state.set_selected_index(selected, window, cx);
-                                state.scroll_to_selected_item(window, cx);
-                            });
-                            this.load = LoadState::Loaded;
-                        }
-                        Err(err) => this.load = LoadState::Failed(err.to_string()),
+                    // Switching twice leaves the first request in flight;
+                    // only the newest answer may replace the list.
+                    if this.generation != generation {
+                        return;
+                    }
+                    if listed.is_unavailable() {
+                        this.load = LoadState::Failed("cannot load runtimes".to_owned());
+                    } else {
+                        let rows = listed
+                            .offers
+                            .into_iter()
+                            .map(|offer| JavaRow {
+                                label: label(&offer),
+                                offer,
+                            })
+                            .collect();
+                        this.list.update(cx, |state, cx| {
+                            state.delegate_mut().set_rows(rows);
+                            let selected = state.delegate().selected.map(IndexPath::new);
+                            state.set_selected_index(selected, window, cx);
+                            state.scroll_to_selected_item(window, cx);
+                        });
+                        this.load = LoadState::Loaded;
                     }
                     // A runtime removed elsewhere leaves no install to report.
                     if let Status::Done { id, .. } = &this.status
@@ -292,7 +333,7 @@ impl JavaDownloadView {
                             .delegate()
                             .all
                             .iter()
-                            .any(|row| &row.component.id == id && row.component.installed)
+                            .any(|row| &row.offer.id == id && row.offer.installed)
                     {
                         this.status = Status::Idle;
                     }
@@ -323,11 +364,11 @@ impl JavaDownloadView {
             return;
         };
         let game_dir = self.game_dir.clone();
-        let id = row.component.id.clone();
+        let provider_id = self.provider.clone();
+        let id = row.offer.id.clone();
         let name = row.label.clone();
-        // Without a native build the x64 one is offered, which the system may
-        // only run through an emulation layer.
-        let downgraded = !row.component.native;
+        // A build for another architecture runs through an emulation layer.
+        let downgraded = !row.offer.native;
         self.status = Status::Working {
             percent: 0.,
             speed: 0.,
@@ -335,10 +376,29 @@ impl JavaDownloadView {
         };
         cx.notify();
 
+        let host = HostInfo::detect();
         self.install_task = cx.spawn_in(window, async move |this, cx| {
             let (sender, receiver) = smol::channel::unbounded::<InstallProgress>();
-            let host = HostInfo::detect();
-            let install = install_with_progress(&game_dir, &id, &host, Some(sender));
+            let sender = std::sync::Arc::new(sender);
+            let progress_sink: OnProgress = std::sync::Arc::new(move |done, total| {
+                let _ = sender.try_send(InstallProgress {
+                    stage: InstallStage::Runtime,
+                    done,
+                    total,
+                });
+            });
+            let install = async move {
+                match provider::find(&provider_id) {
+                    Some(provider) => {
+                        provider
+                            .install(&game_dir, &row.offer, &host, Some(progress_sink))
+                            .await
+                    }
+                    None => Err(cation_core::net::ApiError::Other(
+                        "unknown provider".to_owned(),
+                    )),
+                }
+            };
             let progress = async {
                 let mut rate = Rate::default();
                 rate.begin(Instant::now());
@@ -420,11 +480,17 @@ impl JavaDownloadView {
                 h_flex()
                     .gap_2()
                     .child(
+                        div()
+                            .w(px(160.))
+                            .h_8()
+                            .child(Select::new(&self.provider_state).placeholder("Provider")),
+                    )
+                    .child(
                         Button::new("open-runtime-folder")
                             .icon(IconName::FolderOpen)
                             .tooltip("Open runtimes folder")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                // The folder only exists once a runtime is installed.
+                                // The folder exists only after an install.
                                 let root = runtime_root(&this.game_dir);
                                 if root.is_dir() {
                                     cx.reveal_path(&root);
@@ -462,7 +528,7 @@ impl JavaDownloadView {
                 LoadState::Failed(_) => String::new(),
                 _ => match selected {
                     Some(row) => {
-                        format!("{} {}", row.label, format_size(row.component.size))
+                        format!("{} {}", row.label, format_size(row.offer.size))
                     }
                     None => String::new(),
                 },
@@ -522,7 +588,7 @@ impl JavaDownloadView {
                 Button::new("install-java")
                     .primary()
                     .icon(IconName::HardDrive)
-                    .label(if selected.is_some_and(|row| row.component.installed) {
+                    .label(if selected.is_some_and(|row| row.offer.installed) {
                         "Reinstall"
                     } else {
                         "Install"
@@ -582,19 +648,19 @@ impl Render for JavaDownloadView {
 
 #[cfg(test)]
 mod tests {
-    use super::{JavaComponent, JavaDownloadList, JavaRow, is_snapshot, label};
+    use super::{JavaDownloadList, JavaRow, label};
     use cation_core::java::major_of;
+    use cation_core::java::provider::Offer;
 
-    fn component(id: &str, version: &str) -> JavaComponent {
-        JavaComponent {
-            major: major_of(version),
+    fn offer(id: &str, version: &str) -> Offer {
+        Offer {
             id: id.to_owned(),
-            platform: "mac-os-arm64".to_owned(),
+            major: major_of(version).unwrap_or(0),
             version: version.to_owned(),
-            released: None,
             size: 0,
-            installed: false,
             native: true,
+            installed: false,
+            reference: id.to_owned(),
         }
     }
 
@@ -602,11 +668,11 @@ mod tests {
         vec![
             JavaRow {
                 label: "Java 21".to_owned(),
-                component: component("java-runtime-delta", "21.0.13.1-1"),
+                offer: offer("java-runtime-delta", "21.0.13.1-1"),
             },
             JavaRow {
                 label: "Java 8".to_owned(),
-                component: component("jre-legacy", "8u202"),
+                offer: offer("jre-legacy", "8u202"),
             },
         ]
     }
@@ -614,44 +680,24 @@ mod tests {
     fn ids(list: &JavaDownloadList) -> Vec<String> {
         list.visible
             .iter()
-            .map(|row| row.component.id.clone())
+            .map(|row| row.offer.id.clone())
             .collect()
     }
 
     #[test]
-    fn labels_come_from_the_version_the_component_carries() {
+    fn labels_come_from_the_version_the_offer_carries() {
         assert_eq!(
-            label(&component("java-runtime-delta", "21.0.13.1-1")),
+            label(&offer("java-runtime-delta", "21.0.13.1-1")),
             "Java 21"
         );
-        assert_eq!(label(&component("jre-legacy", "8u202")), "Java 8");
-        assert_eq!(
-            label(&component("java-runtime-gamma-snapshot", "17.0.21.1-1")),
-            "Java 17"
-        );
+        assert_eq!(label(&offer("jre-legacy", "8u202")), "Java 8");
         // A component renamed to a newer Java keeps reporting the truth.
-        assert_eq!(
-            label(&component("java-runtime-delta", "22.0.1-1")),
-            "Java 22"
-        );
-        // Without a readable version the id is all there is to show.
-        assert_eq!(
-            label(&component("java-runtime-something", "not a version")),
-            "java-runtime-something"
-        );
+        assert_eq!(label(&offer("java-runtime-delta", "22.0.1-1")), "Java 22");
     }
 
     #[test]
-    fn a_snapshot_channel_is_not_offered_alongside_its_release() {
-        assert!(is_snapshot(&component(
-            "java-runtime-gamma-snapshot",
-            "17.0.21.1-1"
-        )));
-        assert!(!is_snapshot(&component(
-            "java-runtime-gamma",
-            "17.0.21.1-1"
-        )));
-        assert!(!is_snapshot(&component("jre-legacy", "8u202")));
+    fn a_version_without_a_release_falls_back_to_the_id() {
+        assert_eq!(label(&offer("weird-build", "not a version")), "weird-build");
     }
 
     #[test]
@@ -673,16 +719,16 @@ mod tests {
     }
 
     #[test]
-    fn an_install_marks_the_component() {
+    fn an_install_marks_the_offer() {
         let mut list = JavaDownloadList::new();
         list.set_rows(rows());
         list.set_installed("java-runtime-delta");
         let row = list
             .all
             .iter()
-            .find(|row| row.component.id == "java-runtime-delta")
+            .find(|row| row.offer.id == "java-runtime-delta")
             .unwrap();
-        assert!(row.component.installed);
-        assert!(!list.all[1].component.installed);
+        assert!(row.offer.installed);
+        assert!(!list.all[1].offer.installed);
     }
 }

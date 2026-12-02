@@ -1,7 +1,5 @@
 //! Mojang Java runtime index, platform mapping and install paths.
 
-use std::path::{Path, PathBuf};
-
 use tokio::sync::OnceCell;
 
 use crate::launcher::HostInfo;
@@ -80,11 +78,6 @@ pub fn platform_for(
         })
 }
 
-/// Install directory of one component build.
-pub fn install_root(root: &Path, platform: &str, component: &str) -> PathBuf {
-    root.join(component).join(platform).join(component)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,14 +146,5 @@ mod tests {
         let host = HostInfo::new("linux", "6.8.0", "aarch64");
         let index = index_with("linux", "jre-legacy");
         assert_eq!(platform_for(&index, "jre-legacy", &host), None);
-    }
-
-    #[test]
-    fn install_root_repeats_the_component() {
-        let root = install_root(Path::new("/mc/runtime"), "mac-os-arm64", "jre-legacy");
-        assert_eq!(
-            root,
-            Path::new("/mc/runtime/jre-legacy/mac-os-arm64/jre-legacy")
-        );
     }
 }

@@ -1,5 +1,9 @@
 //! Vanilla install end-to-end against a wiremock server.
 //!
+//! The file is not called `install.rs`: Windows treats an executable whose name
+//! contains `install` as a setup program and refuses to start it without
+//! elevation, which would break `cargo test` on that platform.
+//!
 //! A separate test binary keeps this from sharing the shared server in
 //! `api.rs`, since the API base URL is process-global. The tests within this
 //! binary share that same global, so `serial()` guards each of them.

@@ -59,6 +59,22 @@ impl Ord for Version {
     }
 }
 
+/// Java feature release named by a version string.
+///
+/// Mojang uses both `21.0.13.1-1` and `1.8.0_202`; the legacy `8u202` shape is
+/// not a dotted version, so its leading number is read directly.
+pub fn major_of(version: &str) -> Option<u32> {
+    if let Ok(parsed) = Version::parse(version) {
+        return Some(parsed.major());
+    }
+    version
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum JavaVendor {
     #[default]

@@ -67,6 +67,8 @@ pub type OnBytes = Arc<dyn Fn(u64) + Send + Sync>;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     pub sha1: String,
+    /// Set instead of `sha1` when only a SHA-256 is published.
+    pub sha256: Option<String>,
     pub size: u64,
     /// Digest of the decoded file; `None` when the body is the file.
     pub decoded_sha1: Option<String>,
@@ -77,6 +79,17 @@ impl Object {
     pub fn raw(sha1: impl Into<String>, size: u64) -> Self {
         Self {
             sha1: sha1.into(),
+            sha256: None,
+            size,
+            decoded_sha1: None,
+        }
+    }
+
+    /// A body that is the file, checked against its SHA-256.
+    pub fn raw_sha256(sha256: impl Into<String>, size: u64) -> Self {
+        Self {
+            sha256: Some(sha256.into()),
+            sha1: String::new(),
             size,
             decoded_sha1: None,
         }
@@ -86,6 +99,7 @@ impl Object {
     pub fn compressed(sha1: impl Into<String>, size: u64, decoded_sha1: impl Into<String>) -> Self {
         Self {
             sha1: sha1.into(),
+            sha256: None,
             size,
             decoded_sha1: Some(decoded_sha1.into()),
         }
@@ -124,7 +138,7 @@ pub async fn download(
         }
     }
 
-    if let Err(err) = verify(&part, &object.sha1) {
+    if let Err(err) = verify_object(&part, object) {
         let _ = std::fs::remove_file(&part);
         return Err(err);
     }
@@ -678,6 +692,38 @@ fn verify(part: &Path, sha1: &str) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Checks the body against whichever digest the publisher gave.
+fn verify_object(part: &Path, object: &Object) -> Result<()> {
+    match &object.sha256 {
+        None => verify(part, &object.sha1),
+        Some(expected) => {
+            let actual = sha256_hex_file(part)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(ApiError::Other(format!(
+                    "SHA-256 mismatch: expected {expected}, got {actual}"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Lowercase hex SHA-256 of a file's contents.
+fn sha256_hex_file(path: &Path) -> Result<String> {
+    use sha2::Digest as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
 fn part_path(path: &Path) -> PathBuf {

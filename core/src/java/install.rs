@@ -2,24 +2,21 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use thiserror::Error;
 
-use crate::launcher::{HostInfo, InstallProgress, InstallStage};
+use crate::java::fs;
 use crate::models::java_runtime::{RuntimeFile, RuntimeManifest};
 use crate::net::ApiError;
 use crate::net::download::Object;
-use crate::net::java_runtime;
 use crate::net::jobs::{self, Job, OnProgress};
 use crate::net::runtime;
 
-/// Download threads per install.
 const CONCURRENCY: usize = 16;
 
 #[derive(Debug, Error)]
-pub enum JavaInstallError {
+pub(crate) enum JavaInstallError {
     #[error(transparent)]
     Api(#[from] ApiError),
     #[error("I/O error: {0}")]
@@ -34,11 +31,10 @@ pub enum JavaInstallError {
 
 /// What an install did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JavaOutcome {
+pub(crate) struct JavaOutcome {
     /// Files fetched or unpacked.
-    pub files: usize,
-    /// Bytes fetched.
-    pub bytes: u64,
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
 }
 
 /// State of one directory on disk, as far as the comparison cares.
@@ -48,51 +44,20 @@ enum Local {
     Link { target: String },
 }
 
-/// Installs `component` under the game directory's runtime folder.
+/// Lays `manifest` out under `install_root`.
 ///
-/// The returned future is executor-agnostic; the work runs on the network
-/// runtime.
-pub async fn install_with_progress(
-    game_dir: &Path,
-    component: &str,
-    host: &HostInfo,
-    progress: Option<smol::channel::Sender<InstallProgress>>,
-) -> Result<JavaOutcome, JavaInstallError> {
-    let on_progress: Option<OnProgress> = progress.map(|sender| {
-        let sender = Arc::new(sender);
-        let on_progress: OnProgress = Arc::new(move |done, total| {
-            let _ = sender.try_send(InstallProgress {
-                stage: InstallStage::Runtime,
-                done,
-                total,
-            });
-        });
-        on_progress
-    });
-    install_component(
-        &crate::java::managed::runtime_root(game_dir),
-        component,
-        host,
-        on_progress,
-    )
-    .await
-}
-
-/// Installs `component` for `platform` under `root`.
-///
-/// The directory is removed when anything fails.
-pub async fn install(
-    root: &Path,
-    platform: &str,
-    component: &str,
+/// The tree is removed when anything fails, so no partial runtime survives
+/// under the final name.
+pub(crate) async fn install_manifest(
+    install_root: &Path,
     manifest: &RuntimeManifest,
     on_progress: Option<OnProgress>,
 ) -> Result<JavaOutcome, JavaInstallError> {
-    let install_root = java_runtime::install_root(root, platform, component);
     let parent = install_root
         .parent()
-        .map_or_else(|| install_root.clone(), Path::to_path_buf);
+        .map_or_else(|| install_root.to_path_buf(), Path::to_path_buf);
     let manifest = manifest.clone();
+    let install_root = install_root.to_path_buf();
     let result = runtime::run(async move {
         install_into(&install_root, &manifest, on_progress)
             .await
@@ -106,27 +71,6 @@ pub async fn install(
             Err(JavaInstallError::Api(err))
         }
     }
-}
-
-/// Fetches the component manifest and installs it for this host.
-pub async fn install_component(
-    root: &Path,
-    component: &str,
-    host: &HostInfo,
-    on_progress: Option<OnProgress>,
-) -> Result<JavaOutcome, JavaInstallError> {
-    let index = java_runtime::index().await?;
-    let platform = java_runtime::platform_for(index, component, host).ok_or_else(|| {
-        ApiError::NotFound(format!(
-            "Java runtime {component} for {}-{}",
-            host.os_name, host.os_arch
-        ))
-    })?;
-    let entry = index[platform][component]
-        .first()
-        .ok_or_else(|| ApiError::NotFound(format!("Java runtime {component} for {platform}")))?;
-    let manifest = java_runtime::component_manifest(&entry.manifest).await?;
-    install(root, platform, component, &manifest, on_progress).await
 }
 
 async fn install_into(
@@ -197,8 +141,8 @@ async fn install_into(
     })
 }
 
-/// Picks the compressed body when offered. The uncompressed digest is required,
-/// so an entry carrying only a compressed body is unusable.
+/// Picks the compressed body when offered; its digest is required, so an entry
+/// carrying only a compressed body is unusable.
 fn job_for(path: &Path, file: &RuntimeFile) -> Option<Job> {
     let downloads = file.downloads.as_ref()?;
     let raw = downloads.raw.as_ref()?;
@@ -241,11 +185,8 @@ fn scan(
     sizes: &HashMap<&str, u64>,
 ) -> HashMap<String, Local> {
     let mut local = HashMap::new();
-    for path in walk(install_root) {
-        let Ok(relative) = path.strip_prefix(install_root) else {
-            continue;
-        };
-        let Some(key) = unix_path(relative) else {
+    for path in fs::walk(install_root) {
+        let Some(key) = fs::relative(install_root, &path) else {
             continue;
         };
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
@@ -279,27 +220,6 @@ fn scan(
     local
 }
 
-fn walk(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                stack.push(path.clone());
-            }
-            found.push(path);
-        }
-    }
-    found
-}
-
 fn hash_file(path: &Path) -> std::io::Result<String> {
     use sha1::{Digest as _, Sha1};
     let mut file = std::fs::File::open(path)?;
@@ -321,21 +241,19 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
     Ok(hex)
 }
 
+// Windows has no execute bit, so the helpers below treat it as absent.
 #[cfg(unix)]
 fn is_executable(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     metadata.permissions().mode() & 0o111 != 0
 }
 
-/// Windows has no execute bit, so the attribute is always absent.
 #[cfg(not(unix))]
 fn is_executable(_metadata: &std::fs::Metadata) -> bool {
     false
 }
 
 /// Whether the execute bit still matches the manifest.
-///
-/// Windows has no execute bit, so the attribute never counts as changed there.
 #[cfg(unix)]
 fn executable_matches(local: bool, expected: bool) -> bool {
     local == expected
@@ -347,7 +265,7 @@ fn executable_matches(_local: bool, _expected: bool) -> bool {
 }
 
 /// Sets the execute bit on every executable entry, reporting whether any
-/// permission actually changed.
+/// permission changed.
 #[cfg(unix)]
 fn set_executables(install_root: &Path, manifest: &RuntimeManifest) -> std::io::Result<bool> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -371,7 +289,6 @@ fn set_executables(install_root: &Path, manifest: &RuntimeManifest) -> std::io::
     Ok(changed)
 }
 
-/// Windows has no execute bit, so nothing is ever changed.
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
 fn set_executables(_install_root: &Path, _manifest: &RuntimeManifest) -> std::io::Result<bool> {
@@ -385,37 +302,10 @@ fn create_link(root: &Path, path: &Path, target: &str) -> std::io::Result<()> {
             "unsafe link target: {target}"
         )));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    clear_path(path)?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, path)
-    }
-    #[cfg(not(unix))]
-    {
-        let source = path
-            .parent()
-            .map_or_else(|| PathBuf::from(target), |parent| parent.join(target));
-        std::fs::copy(source, path).map(|_| ())
-    }
+    fs::symlink(Path::new(target), path)
 }
 
-/// Removes a stale entry left at a path that is now a link.
-///
-/// Only a link or file is removed; a directory is not, because it may hold
-/// entries this install did not create.
-fn clear_path(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => std::fs::remove_file(path),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-/// Whether `target`, resolved against the link's parent, stays inside `root`.
+/// Whether `target`, resolved against the link's parent, stays under `root`.
 fn target_stays_inside(root: &Path, path: &Path, target: &str) -> bool {
     // A relative target is what the manifest carries; an absolute one would
     // step outside the tree by definition.
@@ -477,18 +367,6 @@ fn safe_destination(base: &Path, entry: &str) -> Option<PathBuf> {
     Some(base.join(relative))
 }
 
-/// Path of an entry relative to the root, using `/` separators.
-fn unix_path(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            _ => return None,
-        }
-    }
-    Some(parts.join("/"))
-}
-
 /// Path of the digest cache kept beside an installed runtime.
 fn cache_path(install_root: &Path) -> PathBuf {
     let name = install_root
@@ -501,13 +379,12 @@ fn cache_path(install_root: &Path) -> PathBuf {
         .join(format!("{name}.sha1"))
 }
 
-/// Modification time in whole microseconds.
 fn mtime_micros(metadata: &std::fs::Metadata) -> Option<u64> {
     let since = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     u64::try_from(since.as_micros()).ok()
 }
 
-/// Records the digest and modification time of every installed file.
+/// Records the digest and timestamp of every installed file.
 fn write_cache(install_root: &Path, manifest: &RuntimeManifest) -> std::io::Result<()> {
     use std::fmt::Write as _;
     let mut text = String::new();
@@ -529,7 +406,8 @@ fn write_cache(install_root: &Path, manifest: &RuntimeManifest) -> std::io::Resu
     std::fs::write(cache_path(install_root), text)
 }
 
-/// Digest cache kept beside an installed runtime.
+/// Digest cache kept beside an installed runtime, so a reinstall can skip
+/// files that are still intact.
 #[derive(Debug, Default)]
 pub(crate) struct Sha1Cache {
     /// Digest and timestamp per path.
@@ -537,7 +415,7 @@ pub(crate) struct Sha1Cache {
 }
 
 impl Sha1Cache {
-    /// Reads a cache file; a missing or unreadable one is simply empty.
+    /// A missing or unreadable cache is empty.
     pub(crate) fn load(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
@@ -605,27 +483,6 @@ mod tests {
             safe_destination(base, "bin/java"),
             Some(Path::new("/rt/bin/java").to_path_buf())
         );
-    }
-
-    #[test]
-    fn a_stale_entry_is_cleared_before_a_link_replaces_it() {
-        let root = std::env::temp_dir().join(format!("cation-clear-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-
-        let file = root.join("f");
-        std::fs::write(&file, b"old").unwrap();
-        clear_path(&file).unwrap();
-        assert!(!file.exists(), "a file in the way is removed");
-
-        // A directory is left alone: it may hold entries of its own.
-        let dir = root.join("d");
-        std::fs::create_dir_all(dir.join("inner")).unwrap();
-        clear_path(&dir).unwrap();
-        assert!(dir.join("inner").is_dir(), "a directory is kept");
-
-        clear_path(&root.join("absent")).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1,20 +1,21 @@
-//! Java runtime discovery.
+//! Java runtime discovery and installation.
+//!
+//! `finder` and `managed` find runtimes already on this machine, `provider`
+//! lists what the download page can install, and `archive` unpacks one.
 
-pub mod catalog;
+pub(crate) mod archive;
 pub mod finder;
-pub mod install;
+pub(crate) mod fs;
+pub(crate) mod install;
 pub mod managed;
 pub mod manager;
+pub mod provider;
 pub mod version;
 
-pub use catalog::{JavaCatalog, JavaComponent, available, major_of};
 pub use finder::{JavaFinder, find_java_paths};
-pub use install::{
-    JavaInstallError, JavaOutcome, install, install_component, install_with_progress,
-};
 pub use managed::{ManagedRuntime, runtime_root};
 pub use manager::{
     JAVA_EXECUTABLE, JavaError, JavaInstallation, JavaScan, java_list, java_list_blocking,
     parse_properties,
 };
-pub use version::{JavaArch, JavaVendor, JavaVersion, Version};
+pub use version::{JavaArch, JavaVendor, JavaVersion, Version, major_of};

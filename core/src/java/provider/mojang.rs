@@ -1,19 +1,19 @@
-//! Java runtimes published for this host.
+//! Java runtimes Mojang publishes for this host.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::java::managed;
-use crate::java::version::Version;
+use crate::java::version::major_of;
 use crate::launcher::HostInfo;
-use crate::models::java_runtime::{RuntimeFile, RuntimeIndex};
+use crate::models::java_runtime::{RuntimeFile, RuntimeIndex, RuntimeManifest};
 use crate::models::minecraft::DownloadInfo;
 use crate::net::java_runtime;
 use crate::net::{ApiError, runtime};
 
 /// One runtime Mojang publishes for this host.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JavaComponent {
+pub struct Component {
     /// Component identifier, e.g. `java-runtime-delta`.
     pub id: String,
     /// Platform key the host resolves to, e.g. `mac-os-arm64`.
@@ -33,28 +33,18 @@ pub struct JavaComponent {
 
 /// The runtimes published for one host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JavaCatalog {
+pub struct Catalog {
     /// Components, newest first.
-    pub components: Vec<JavaComponent>,
+    pub components: Vec<Component>,
     /// Components whose manifest could not be fetched or parsed.
     pub failed: usize,
-}
-
-impl JavaCatalog {
-    /// Whether nothing could be listed and something went wrong doing it.
-    ///
-    /// An empty list with no failures means the index has nothing for this
-    /// host, which is a different answer.
-    pub fn is_unavailable(&self) -> bool {
-        self.components.is_empty() && self.failed > 0
-    }
 }
 
 /// Components published for `host`, newest first.
 ///
 /// A component whose manifest carries no JVM is left out: `minecraft-java-exe`
 /// is a launcher stub, not a runtime.
-pub async fn available(game_dir: &Path, host: &HostInfo) -> Result<JavaCatalog, ApiError> {
+pub async fn available(game_dir: &Path, host: &HostInfo) -> Result<Catalog, ApiError> {
     let root = managed::runtime_root(game_dir);
     let host = host.clone();
     let native = java_runtime::platforms(host.os_name, host.os_arch)
@@ -70,7 +60,7 @@ pub async fn available(game_dir: &Path, host: &HostInfo) -> Result<JavaCatalog, 
                 let Some(size) = jvm_size(&manifest.files) else {
                     return Ok(None);
                 };
-                Ok::<_, ApiError>(Some(JavaComponent {
+                Ok::<_, ApiError>(Some(Component {
                     native: Some(row.platform.as_str()) == native,
                     installed: managed::is_installed(&root, &row.id, &row.platform),
                     major: major_of(&row.version),
@@ -82,7 +72,7 @@ pub async fn available(game_dir: &Path, host: &HostInfo) -> Result<JavaCatalog, 
                 }))
             });
         }
-        let mut catalog = JavaCatalog::default();
+        let mut catalog = Catalog::default();
         while let Some(joined) = set.join_next().await {
             match joined {
                 Ok(Ok(Some(component))) => catalog.components.push(component),
@@ -163,22 +153,6 @@ fn candidates(index: &RuntimeIndex, host: &HostInfo) -> Vec<Candidate> {
     result
 }
 
-/// Java feature release named by a version string.
-///
-/// Mojang uses both `21.0.13.1-1` and `1.8.0_202`; the legacy `8u202` shape is
-/// not a dotted version, so its leading number is read directly.
-pub fn major_of(version: &str) -> Option<u32> {
-    if let Ok(parsed) = Version::parse(version) {
-        return Some(parsed.major());
-    }
-    version
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect::<String>()
-        .parse()
-        .ok()
-}
-
 /// Orders newest first and drops builds that are the same runtime under two
 /// names.
 ///
@@ -187,7 +161,7 @@ pub fn major_of(version: &str) -> Option<u32> {
 /// version are both kept even when they share a Java release, since only one
 /// of them may be installable. The installed build is preferred, then the
 /// native one.
-fn sort(list: &mut Vec<JavaComponent>) {
+fn sort(list: &mut Vec<Component>) {
     list.sort_by(|a, b| {
         b.major
             .cmp(&a.major)
@@ -201,8 +175,106 @@ fn sort(list: &mut Vec<JavaComponent>) {
     list.retain(|component| seen.insert((component.version.clone(), is_snapshot(component))));
 }
 
-fn is_snapshot(component: &JavaComponent) -> bool {
+fn is_snapshot(component: &Component) -> bool {
     component.id.ends_with("-snapshot")
+}
+
+/// Mojang: one manifest per build, installed file by file.
+pub struct MojangProvider;
+
+impl MojangProvider {
+    /// Fetches the manifest for `component`, with the platform it came from.
+    async fn manifest(
+        component: &str,
+        host: &HostInfo,
+    ) -> Result<(&'static str, RuntimeManifest), ApiError> {
+        let index = java_runtime::index().await?;
+        let platform = java_runtime::platform_for(index, component, host).ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "Java runtime {component} for {}-{}",
+                host.os_name, host.os_arch
+            ))
+        })?;
+        let entry = index[platform][component].first().ok_or_else(|| {
+            ApiError::NotFound(format!("Java runtime {component} for {platform}"))
+        })?;
+        let manifest = java_runtime::component_manifest(&entry.manifest).await?;
+        Ok((platform, manifest))
+    }
+}
+
+impl super::Provider for MojangProvider {
+    fn id(&self) -> &'static str {
+        "mojang"
+    }
+
+    fn name(&self) -> &'static str {
+        "Mojang"
+    }
+
+    fn available<'a>(
+        &'a self,
+        game_dir: &'a Path,
+        host: &'a HostInfo,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::OfferList> + Send + 'a>> {
+        Box::pin(async move {
+            let listed = match available(game_dir, host).await {
+                Ok(catalog) => catalog,
+                Err(err) => {
+                    tracing::warn!("cannot list Mojang runtimes: {err}");
+                    return super::OfferList {
+                        offers: Vec::new(),
+                        failed: true,
+                    };
+                }
+            };
+            let offers = listed
+                .components
+                .into_iter()
+                .filter(|component| !component.id.ends_with("-snapshot"))
+                .map(|component| super::Offer {
+                    installed: component.installed,
+                    native: component.native,
+                    id: component.id.clone(),
+                    major: component.major.unwrap_or(0),
+                    version: component.version,
+                    size: component.size,
+                    reference: component.id,
+                })
+                .collect();
+            super::OfferList {
+                offers,
+                failed: listed.failed > 0,
+            }
+        })
+    }
+
+    fn install<'a>(
+        &'a self,
+        game_dir: &'a Path,
+        offer: &'a super::Offer,
+        host: &'a HostInfo,
+        on_progress: Option<crate::net::jobs::OnProgress>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<super::Installed, ApiError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            // The manifest can fall back to another platform, and the install
+            // has to land under the one it actually came from.
+            let (platform, manifest) = Self::manifest(&offer.reference, host).await?;
+            let install_root =
+                managed::install_root(&managed::runtime_root(game_dir), &offer.id, platform)
+                    .ok_or_else(|| ApiError::Other("unsafe runtime name".to_owned()))?;
+            let outcome =
+                crate::java::install::install_manifest(&install_root, &manifest, on_progress)
+                    .await
+                    .map_err(|err| ApiError::Other(err.to_string()))?;
+            Ok(super::Installed {
+                files: outcome.files,
+                bytes: outcome.bytes,
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -317,8 +389,8 @@ mod tests {
         assert_eq!(major_of("not a version"), None);
     }
 
-    fn entry(id: &str, version: &str, native: bool, installed: bool) -> JavaComponent {
-        JavaComponent {
+    fn entry(id: &str, version: &str, native: bool, installed: bool) -> Component {
+        Component {
             id: id.to_owned(),
             platform: if native { "mac-os-arm64" } else { "mac-os" }.to_owned(),
             version: version.to_owned(),
@@ -370,7 +442,7 @@ mod tests {
     #[test]
     fn newest_release_comes_first() {
         let mut list = vec![
-            JavaComponent {
+            Component {
                 id: "jre-legacy".to_owned(),
                 platform: "mac-os".to_owned(),
                 version: "1.8.0_202".to_owned(),
@@ -380,7 +452,7 @@ mod tests {
                 installed: false,
                 native: true,
             },
-            JavaComponent {
+            Component {
                 id: "java-runtime-delta".to_owned(),
                 platform: "mac-os-arm64".to_owned(),
                 version: "21.0.13.1-1".to_owned(),

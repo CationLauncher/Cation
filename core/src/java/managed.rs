@@ -23,8 +23,8 @@ pub struct ManagedRuntime {
 
 /// The `bin` directory below `root`, when the runtime has one.
 ///
-/// A macOS build nests everything in `jre.bundle/Contents/Home`, so the
-/// executable is not always directly below the install root.
+/// A macOS build nests the runtime in a bundle, so the executable is not
+/// always directly below the install root; the tree is searched instead.
 pub fn bin_dir(root: &Path) -> Option<PathBuf> {
     let direct = root.join("bin");
     if direct.join(JAVA_EXECUTABLE).is_file() {
@@ -76,9 +76,20 @@ pub fn list(root: &Path) -> Vec<ManagedRuntime> {
     result
 }
 
+/// Key reported for a host Mojang publishes no runtime for.
+pub const UNKNOWN_PLATFORM: &str = "unknown";
+
+/// Platform key a runtime for this host installs under.
+pub fn platform_for(host: &crate::launcher::HostInfo) -> String {
+    crate::net::java_runtime::platforms(host.os_name, host.os_arch)
+        .first()
+        .unwrap_or(&UNKNOWN_PLATFORM)
+        .to_string()
+}
+
 /// Whether `component` is already installed for `platform`.
 pub fn is_installed(root: &Path, component: &str, platform: &str) -> bool {
-    install_dir(root, component, platform).is_some_and(|dir| bin_dir(&dir).is_some())
+    install_root(root, component, platform).is_some_and(|dir| bin_dir(&dir).is_some())
 }
 
 /// Removes an installed runtime together with its digest cache.
@@ -118,7 +129,16 @@ pub fn dir_size(path: &Path) -> u64 {
         .sum()
 }
 
-/// `<root>/<component>/<platform>`, refusing names that are not one segment.
+/// Directory one component is installed into.
+///
+/// The component name repeats below the platform, mirroring Mojang's layout.
+/// Names that are not one segment are refused, so a caller cannot be pointed
+/// outside `root`.
+pub fn install_root(root: &Path, component: &str, platform: &str) -> Option<PathBuf> {
+    install_dir(root, component, platform).map(|dir| dir.join(component))
+}
+
+/// `<root>/<component>/<platform>`, the folder holding one component's build.
 fn install_dir(root: &Path, component: &str, platform: &str) -> Option<PathBuf> {
     if !plain(component) || !plain(platform) {
         return None;
@@ -126,6 +146,7 @@ fn install_dir(root: &Path, component: &str, platform: &str) -> Option<PathBuf> 
     Some(root.join(component).join(platform))
 }
 
+/// Whether `name` is a single path segment, so joining it cannot escape.
 fn plain(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -157,6 +178,15 @@ fn file_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_root_repeats_the_component() {
+        let root = install_root(Path::new("/mc/runtime"), "jre-legacy", "mac-os-arm64");
+        assert_eq!(
+            root.as_deref(),
+            Some(Path::new("/mc/runtime/jre-legacy/mac-os-arm64/jre-legacy"))
+        );
+    }
 
     fn setup(tag: &str) -> PathBuf {
         let root =

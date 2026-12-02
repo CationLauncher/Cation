@@ -6,7 +6,8 @@
 
 #![allow(unsafe_code)]
 
-use cation_core::java::install_component;
+use cation_core::java::provider::Installed;
+use cation_core::java::provider::{self, Offer};
 use cation_core::launcher::HostInfo;
 use cation_core::net::client;
 use tokio::sync::OnceCell;
@@ -18,6 +19,29 @@ const README: &[u8] = b"readme bytes";
 const LINK_TARGET: &[u8] = b"shared license";
 
 static SERVER: OnceCell<MockServer> = OnceCell::const_new();
+
+/// Installs through the provider, which is the path the download page takes.
+async fn install_component(
+    root: &std::path::Path,
+    component: &str,
+    host: &HostInfo,
+    progress: Option<cation_core::net::jobs::OnProgress>,
+) -> Result<Installed, String> {
+    let offer = Offer {
+        id: component.to_owned(),
+        major: 0,
+        version: String::new(),
+        size: 0,
+        native: true,
+        installed: false,
+        reference: component.to_owned(),
+    };
+    provider::find("mojang")
+        .ok_or_else(|| "no mojang provider".to_owned())?
+        .install(root, &offer, host, progress)
+        .await
+        .map_err(|err| err.to_string())
+}
 
 /// Shared server with every mock mounted once.
 async fn server() -> &'static MockServer {
@@ -57,12 +81,12 @@ fn lzma(input: &[u8]) -> Vec<u8> {
 
 /// Manifest paths sit under the platform's layout: macOS nests everything in
 /// `jre.bundle/Contents/Home`.
+/// Layout the manifest uses for the host under test.
+///
+/// The fixture host is Windows, so it never nests the runtime; a macOS-shaped
+/// manifest would be tested by passing a macOS host instead.
 fn root_prefix() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "jre.bundle/Contents/Home/"
-    } else {
-        ""
-    }
+    ""
 }
 
 fn manifest_body() -> serde_json::Value {
@@ -161,6 +185,7 @@ async fn installs_and_decodes_compressed_bodies() {
 
     // The install root repeats the component name.
     let install_root = root
+        .join("runtime")
         .join("test-runtime")
         .join("windows-x64")
         .join("test-runtime");
@@ -229,7 +254,7 @@ async fn an_unknown_component_fails_without_touching_disk() {
     let err = install_component(&root, "absent-runtime", &host, None)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("absent-runtime"), "got: {err}");
+    assert!(err.contains("absent-runtime"), "got: {err}");
     assert!(!root.exists(), "nothing was created");
 }
 
@@ -246,6 +271,7 @@ async fn an_arm64_host_falls_back_to_the_x64_build() {
         .unwrap();
     assert_eq!(outcome.files, 3);
     let install_root = root
+        .join("runtime")
         .join("test-runtime")
         .join("windows-x64")
         .join("test-runtime");
@@ -264,6 +290,6 @@ async fn a_component_with_no_candidates_fails() {
     let err = install_component(&root, "empty-runtime", &host, None)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("empty-runtime"), "got: {err}");
+    assert!(err.contains("empty-runtime"), "got: {err}");
     assert!(!root.exists(), "nothing was created");
 }
