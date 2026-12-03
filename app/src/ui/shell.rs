@@ -32,6 +32,7 @@ pub fn open_home_window(cx: &mut App) {
         cx.new(|cx| ShellView::new(window, cx))
     })
     .expect("failed to open window");
+    cx.activate(true);
 }
 
 /// Tabs, in display order.
