@@ -5,7 +5,9 @@
 
 mod ui;
 
-use gpui_kit::QuitMode;
+use gpui_kit::*;
+
+actions!(cation, [Quit]);
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
@@ -33,7 +35,18 @@ fn main() -> anyhow::Result<()> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
             gpui_kit::init(cx);
+            set_app_menus(cx);
             ui::open_home_window(cx);
         });
     Ok(())
+}
+
+/// The application menu, and the shortcuts its items carry.
+///
+/// macOS routes Cmd+Q through this menu, and gpui freezes each accelerator into
+/// the item as the menus are set — so the bindings have to come first.
+fn set_app_menus(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+    cx.set_menus([Menu::new("Cation").items([MenuItem::action("Quit Cation", Quit)])]);
 }
