@@ -65,9 +65,18 @@ fn error_panel(err: &str, cx: &mut Context<JavaView>) -> AnyElement {
         .into_any_element()
 }
 
-/// Title line: the kind of runtime and the Java it provides.
-fn title(row: &JavaInstallation) -> String {
-    format!("{} {}", row.kind(), row.version.version_raw)
+/// Title line: the Java the runtime provides.
+///
+/// The kind of runtime is a tag beside the title, so the title is the version
+/// alone.
+fn title(row: &JavaInstallation) -> &str {
+    &row.version.version_raw
+}
+
+/// The runtime named in full, for the places that render no tags: the delete
+/// prompt and the accessible name of a row.
+fn full_name(row: &JavaInstallation) -> String {
+    format!("{} {}", row.kind(), title(row))
 }
 
 /// Everything a row stands for, for the search box.
@@ -75,7 +84,8 @@ fn title(row: &JavaInstallation) -> String {
 /// The path is searchable even though the row does not show it.
 fn search_text(row: &JavaInstallation) -> String {
     format!(
-        "{} {} {} {} {}",
+        "{} {} {} {} {} {}",
+        row.kind(),
         title(row),
         row.version.vendor_raw,
         arch_label(row),
@@ -85,7 +95,7 @@ fn search_text(row: &JavaInstallation) -> String {
     .to_lowercase()
 }
 
-/// Vendor, architecture and ownership, as tags under the title.
+/// Kind, vendor, architecture and ownership, as tags under the title.
 ///
 /// Kept on one clipped row: the list measures a row at its narrowest, and a
 /// wrapping row would report the height of its fully wrapped self.
@@ -95,6 +105,7 @@ fn tags(row: &JavaInstallation, cx: &App) -> impl IntoElement {
         .min_w_0()
         .overflow_hidden()
         .gap_2()
+        .child(tag(row.kind(), cx))
         .child(tag(row.version.vendor_raw.clone(), cx))
         .child(tag(arch_label(row).to_owned(), cx))
         .when(row.is_managed(), |this| {
@@ -221,7 +232,7 @@ impl ListDelegate for JavaList {
                 .selected(selected)
                 .accessibility_label(format!(
                     "{} {} {}",
-                    title(&row),
+                    full_name(&row),
                     row.version.vendor_raw,
                     arch_label(&row)
                 ))
@@ -360,7 +371,7 @@ impl JavaView {
         if self.busy {
             return;
         }
-        let label = title(&row);
+        let label = full_name(&row);
         let entity = cx.entity();
         let game_dir = self.game_dir.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -572,7 +583,7 @@ impl Render for JavaView {
 #[cfg(test)]
 mod tests {
     // `gpui::test` shadows the std attribute through the glob imports above.
-    use super::{JavaInstallation, JavaList, PathBuf, arch_label, search_text, title};
+    use super::{JavaInstallation, JavaList, PathBuf, arch_label, full_name, search_text, title};
     use cation_core::java::JavaVersion;
 
     fn runtime(path: &str, version: &str, vendor: &str) -> JavaInstallation {
@@ -585,10 +596,9 @@ mod tests {
     }
 
     fn rows() -> Vec<JavaInstallation> {
-        vec![
-            runtime("/jdk-21/bin", "21.0.1", "Microsoft"),
-            runtime("/jre-8/bin", "1.8.0_202", "Oracle Corporation"),
-        ]
+        let mut jdk = runtime("/jdk-21/bin", "21.0.1", "Microsoft");
+        jdk.jdk = true;
+        vec![jdk, runtime("/jre-8/bin", "1.8.0_202", "Oracle Corporation")]
     }
 
     fn paths(list: &JavaList) -> Vec<String> {
@@ -672,15 +682,16 @@ mod tests {
     }
 
     #[test]
-    fn the_title_names_the_kind_and_the_java_version() {
-        assert_eq!(
-            title(&runtime("/a/bin", "21.0.1", "Microsoft")),
-            "JRE 21.0.1"
-        );
+    fn the_title_is_the_java_version_and_the_kind_is_a_tag() {
+        let row = runtime("/a/bin", "21.0.1", "Microsoft");
+        assert_eq!(title(&row), "21.0.1");
+        // The kind still names the runtime where no tag can sit.
+        assert_eq!(full_name(&row), "JRE 21.0.1");
 
         let mut jdk = runtime("/b/bin", "1.8.0_202", "Oracle Corporation");
         jdk.jdk = true;
-        assert_eq!(title(&jdk), "JDK 1.8.0_202");
+        assert_eq!(title(&jdk), "1.8.0_202");
+        assert_eq!(full_name(&jdk), "JDK 1.8.0_202");
     }
 
     #[test]
@@ -688,7 +699,8 @@ mod tests {
         let mut list = JavaList::new();
         list.set_rows(rows());
 
-        // Vendor and kind moved from the title into tags; both are searchable.
+        // Vendor, kind and architecture are tags; every one of them is
+        // searchable.
         for query in ["oracle", "jre 1.8", "8.0_202"] {
             list.query = query.to_owned();
             list.apply();
@@ -697,6 +709,13 @@ mod tests {
                 ["/jre-8/bin"],
                 "{query} should find the Java 8 runtime"
             );
+        }
+
+        // The kind tag narrows the list to one side or the other.
+        for (query, expected) in [("jdk", "/jdk-21/bin"), ("jre", "/jre-8/bin")] {
+            list.query = query.to_owned();
+            list.apply();
+            assert_eq!(paths(&list), [expected], "{query} should find that kind");
         }
 
         // Both runtimes are aarch64, so the architecture tag matches both.
