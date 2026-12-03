@@ -17,16 +17,32 @@ use cation_core::launcher::{
     validate_name,
 };
 
-use super::shared::{LoadState, RunRegistry, SelectItem};
+use super::shared::{LoadState, RunRegistry, SelectItem, working};
 
 pub struct InstancesView {
     game_dir: PathBuf,
     list: Entity<ListState<InstanceList>>,
     load: LoadState,
-    state: LoadState,
+    /// The row operation in flight, named for the status line.
+    operation: Option<Operation>,
     rename_input: Entity<InputState>,
     delete_target: Entity<SelectState<Vec<SelectItem>>>,
     task: Task<()>,
+}
+
+#[derive(Debug, Clone)]
+enum Operation {
+    Rename { name: String },
+    Delete { name: String },
+}
+
+impl Operation {
+    fn label(&self) -> String {
+        match self {
+            Self::Rename { name } => format!("Renaming {name}..."),
+            Self::Delete { name } => format!("Deleting {name}..."),
+        }
+    }
 }
 
 struct InstanceList {
@@ -34,6 +50,8 @@ struct InstanceList {
     visible: Vec<InstanceInfo>,
     selected: Option<usize>,
     query: String,
+    /// Whether the list is being read, as opposed to a row operation.
+    loading: bool,
 }
 
 impl InstanceList {
@@ -43,11 +61,13 @@ impl InstanceList {
             visible: Vec::new(),
             selected: None,
             query: String::new(),
+            loading: false,
         }
     }
 
     fn set_rows(&mut self, rows: Vec<InstanceInfo>) {
         self.all = rows;
+        self.loading = false;
         self.apply();
     }
 
@@ -87,6 +107,10 @@ impl ListDelegate for InstanceList {
 
     fn items_count(&self, _section: usize, _cx: &App) -> usize {
         self.visible.len()
+    }
+
+    fn loading(&self, _cx: &App) -> bool {
+        self.loading
     }
 
     fn set_selected_index(
@@ -160,7 +184,7 @@ impl InstancesView {
             game_dir,
             list,
             load: LoadState::Idle,
-            state: LoadState::Idle,
+            operation: None,
             rename_input,
             delete_target,
             task: Task::ready(()),
@@ -174,6 +198,10 @@ impl InstancesView {
             return;
         }
         self.load = LoadState::Loading;
+        self.list.update(cx, |state, cx| {
+            state.delegate_mut().loading = true;
+            cx.notify();
+        });
         cx.notify();
         let game_dir = self.game_dir.clone();
         self.task = cx.spawn_in(window, async move |this, cx| {
@@ -201,7 +229,7 @@ impl InstancesView {
     }
 
     fn busy(&self) -> bool {
-        matches!(self.state, LoadState::Loading)
+        self.operation.is_some()
     }
 
     fn running(&self, cx: &App, name: &str) -> bool {
@@ -279,7 +307,8 @@ impl InstancesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state = LoadState::Loading;
+        // The row still carries the old name, so the status names that.
+        self.operation = Some(Operation::Rename { name: from.clone() });
         cx.notify();
         let label = to.clone();
         self.task = cx.spawn_in(window, async move |this, cx| {
@@ -291,7 +320,7 @@ impl InstancesView {
                 .await;
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.state = LoadState::Idle;
+                    this.operation = None;
                     if let Ok(rows) = &result {
                         this.set_rows(rows.clone(), window, cx);
                     }
@@ -373,7 +402,7 @@ impl InstancesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.state = LoadState::Loading;
+        self.operation = Some(Operation::Delete { name: name.clone() });
         cx.notify();
         let label = name.clone();
         self.task = cx.spawn_in(window, async move |this, cx| {
@@ -385,7 +414,7 @@ impl InstancesView {
                 .await;
             let _ = cx.update(|window, app| {
                 let _ = this.update(app, |this, cx| {
-                    this.state = LoadState::Idle;
+                    this.operation = None;
                     if let Ok(rows) = &result {
                         this.set_rows(rows.clone(), window, cx);
                     }
@@ -401,12 +430,18 @@ impl InstancesView {
 
 impl Render for InstancesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = match (&self.state, &self.load) {
-            (LoadState::Loading, _) => "Working...".to_owned(),
-            (LoadState::Failed(err), _) | (_, LoadState::Failed(err)) => err.clone(),
-            (_, LoadState::Loading) => "Loading instances...".to_owned(),
-            _ => String::new(),
+        // A row operation outranks a list read.
+        let status = match &self.operation {
+            Some(operation) => Some((operation.label(), true)),
+            None => match &self.load {
+                LoadState::Loading => Some(("Loading instances...".to_owned(), true)),
+                LoadState::Failed(err) => Some((err.clone(), false)),
+                _ => None,
+            },
         };
+        let renaming = matches!(self.operation, Some(Operation::Rename { .. }));
+        let deleting = matches!(self.operation, Some(Operation::Delete { .. }));
+        let reading = matches!(self.load, LoadState::Loading);
         v_flex()
             .size_full()
             .p_4()
@@ -421,12 +456,15 @@ impl Render for InstancesView {
                     .rounded(cx.theme().radius)
                     .child(List::new(&self.list).search_placeholder("Search instances")),
             )
-            .when(!status.is_empty(), |this| {
-                this.child(
-                    Label::new(status)
+            .when_some(status, |this, (text, busy)| {
+                this.child(if busy {
+                    working(text, cx).into_any_element()
+                } else {
+                    Label::new(text)
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground),
-                )
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element()
+                })
             })
             .child(
                 h_flex()
@@ -436,7 +474,8 @@ impl Render for InstancesView {
                         Button::new("rename")
                             .primary()
                             .label("Rename")
-                            .disabled(self.busy())
+                            .loading(renaming)
+                            .disabled(deleting)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_rename(window, cx);
                             })),
@@ -444,7 +483,8 @@ impl Render for InstancesView {
                     .child(
                         Button::new("delete")
                             .label("Delete")
-                            .disabled(self.busy())
+                            .loading(deleting)
+                            .disabled(renaming)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_delete(window, cx);
                             })),
@@ -452,6 +492,7 @@ impl Render for InstancesView {
                     .child(
                         Button::new("open-folder")
                             .label("Open folder")
+                            .disabled(self.busy())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.reveal_path(&this.game_dir);
                             })),
@@ -459,9 +500,34 @@ impl Render for InstancesView {
                     .child(
                         Button::new("refresh")
                             .label("Refresh")
+                            .loading(reading)
                             .disabled(self.busy())
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // `gpui::test` shadows the std attribute through the glob imports above.
+    use super::Operation;
+
+    #[test]
+    fn an_operation_says_what_it_is_doing() {
+        assert_eq!(
+            Operation::Rename {
+                name: "1.21".to_owned()
+            }
+            .label(),
+            "Renaming 1.21..."
+        );
+        assert_eq!(
+            Operation::Delete {
+                name: "1.21".to_owned()
+            }
+            .label(),
+            "Deleting 1.21..."
+        );
     }
 }

@@ -22,7 +22,7 @@ use cation_core::net::jobs::OnProgress;
 
 use super::shared::{
     JavaRevision, LoadState, Rate, SelectItem, format_remaining, format_size, format_speed,
-    remaining, tag,
+    remaining, tag, working,
 };
 
 pub struct JavaDownloadView {
@@ -62,6 +62,8 @@ struct JavaDownloadList {
     visible: Vec<JavaRow>,
     selected: Option<usize>,
     query: String,
+    /// Whether the catalogue is being read, as opposed to an install.
+    loading: bool,
 }
 
 impl JavaDownloadList {
@@ -71,11 +73,13 @@ impl JavaDownloadList {
             visible: Vec::new(),
             selected: None,
             query: String::new(),
+            loading: false,
         }
     }
 
     fn set_rows(&mut self, rows: Vec<JavaRow>) {
         self.all = rows;
+        self.loading = false;
         self.apply();
     }
 
@@ -130,6 +134,10 @@ impl ListDelegate for JavaDownloadList {
 
     fn items_count(&self, _section: usize, _cx: &App) -> usize {
         self.visible.len()
+    }
+
+    fn loading(&self, _cx: &App) -> bool {
+        self.loading
     }
 
     fn set_selected_index(
@@ -270,6 +278,12 @@ impl JavaDownloadView {
                 }
                 this.provider = picked;
                 this.status = Status::Idle;
+                // The rows belong to the provider just left, so drop them.
+                this.list.update(cx, |state, cx| {
+                    state.delegate_mut().set_rows(Vec::new());
+                    state.set_selected_index(None, window, cx);
+                    cx.notify();
+                });
                 this.reload(window, cx);
             },
         ));
@@ -283,6 +297,10 @@ impl JavaDownloadView {
         self.load = LoadState::Loading;
         self.generation += 1;
         let generation = self.generation;
+        self.list.update(cx, |state, cx| {
+            state.delegate_mut().loading = true;
+            cx.notify();
+        });
         cx.notify();
         let game_dir = self.game_dir.clone();
         let provider_id = self.provider.clone();
@@ -302,6 +320,9 @@ impl JavaDownloadView {
                         return;
                     }
                     if listed.is_unavailable() {
+                        // A failed load replaces the list, so clear the flag.
+                        this.list
+                            .update(cx, |state, _| state.delegate_mut().loading = false);
                         this.load = LoadState::Failed("cannot load runtimes".to_owned());
                     } else {
                         let rows = listed
@@ -498,7 +519,7 @@ impl JavaDownloadView {
                         Button::new("reload-java-list")
                             .icon(IconName::RefreshCw)
                             .tooltip("Reload the list")
-                            .disabled(matches!(self.load, LoadState::Loading))
+                            .loading(matches!(self.load, LoadState::Loading))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reload(window, cx);
                             })),
@@ -516,17 +537,19 @@ impl JavaDownloadView {
             Status::Working { percent, .. } => *percent,
             _ => 0.,
         };
-        let status_line = match &self.status {
+        // A known total gets the bar above; an unknown wait gets the spinner.
+        let (status_line, in_progress) = match &self.status {
             Status::Idle => match &self.load {
-                LoadState::Loading => "Loading runtimes...".to_owned(),
+                LoadState::Loading => ("Loading runtimes...".to_owned(), true),
                 // The failure is shown in place of the list.
-                LoadState::Failed(_) => String::new(),
-                _ => match selected {
-                    Some(row) => {
-                        format!("{} {}", row.label, format_size(row.offer.size))
-                    }
-                    None => String::new(),
-                },
+                LoadState::Failed(_) => (String::new(), false),
+                _ => (
+                    match selected {
+                        Some(row) => format!("{} {}", row.label, format_size(row.offer.size)),
+                        None => String::new(),
+                    },
+                    false,
+                ),
             },
             Status::Working {
                 percent,
@@ -541,20 +564,23 @@ impl JavaDownloadView {
                 if let Some(eta) = eta {
                     let _ = write!(line, " · {}", format_remaining(*eta));
                 }
-                line
+                (line, false)
             }
             Status::Done {
                 label, downgraded, ..
             } => {
                 if *downgraded {
-                    format!(
-                        "{label} installed · this system has no native build, so the x64 one was used"
+                    (
+                        format!(
+                            "{label} installed · this system has no native build, so the x64 one was used"
+                        ),
+                        false,
                     )
                 } else {
-                    format!("{label} installed")
+                    (format!("{label} installed"), false)
                 }
             }
-            Status::Failed(err) => format!("Install failed: {err}"),
+            Status::Failed(err) => (format!("Install failed: {err}"), false),
         };
 
         h_flex()
@@ -572,11 +598,14 @@ impl JavaDownloadView {
                         )
                     })
                     .when(!status_line.is_empty(), |this| {
-                        this.child(
-                            Label::new(status_line)
+                        this.child(if in_progress {
+                            working(status_line.clone(), cx).into_any_element()
+                        } else {
+                            Label::new(status_line.clone())
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        )
+                                .text_color(cx.theme().muted_foreground)
+                                .into_any_element()
+                        })
                     }),
             )
             .child(

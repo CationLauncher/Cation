@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::h_flex;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::{ActiveTheme as _, ColorName, Sizable as _};
 use gpui_kit::*;
@@ -179,6 +181,18 @@ pub fn tag(label: impl Into<SharedString>, color: ColorName, cx: &App) -> Tag {
                 .line_height(relative(1.25))
                 .text_color(foreground),
         )
+}
+
+/// A spinner and the work it names.
+///
+/// Failures use a plain label: a spinner that outlives its task reads as a
+/// hang.
+pub fn working(label: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    let color = cx.theme().muted_foreground;
+    h_flex()
+        .gap_1p5()
+        .child(Spinner::new().xsmall().color(color))
+        .child(Label::new(label.into()).text_xs().text_color(color))
 }
 
 /// Select item with a display label separate from its value.

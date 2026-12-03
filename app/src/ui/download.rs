@@ -20,7 +20,7 @@ use cation_core::launcher::{
 use cation_core::net::minecraft::version_manifest;
 use cation_core::net::runtime;
 
-use super::shared::{LoadState, Rate, format_remaining, format_speed, remaining, tag};
+use super::shared::{LoadState, Rate, format_remaining, format_speed, remaining, tag, working};
 
 /// One row of the version list.
 #[derive(Debug, Clone)]
@@ -210,6 +210,8 @@ pub struct VersionList {
     selected: Option<usize>,
     query: String,
     filter: Filter,
+    /// Whether the manifest is being read, as opposed to an install.
+    loading: bool,
 }
 
 impl VersionList {
@@ -220,11 +222,13 @@ impl VersionList {
             selected: None,
             query: String::new(),
             filter: Filter::default(),
+            loading: false,
         }
     }
 
     fn set_rows(&mut self, rows: Vec<VersionRow>) {
         self.all = rows;
+        self.loading = false;
         self.apply();
     }
 
@@ -272,6 +276,10 @@ impl ListDelegate for VersionList {
 
     fn items_count(&self, _section: usize, _cx: &App) -> usize {
         self.visible.len()
+    }
+
+    fn loading(&self, _cx: &App) -> bool {
+        self.loading
     }
 
     fn set_selected_index(
@@ -384,6 +392,10 @@ impl DownloadView {
     /// Loads the version manifest.
     pub fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.load = LoadState::Loading;
+        self.list.update(cx, |state, cx| {
+            state.delegate_mut().loading = true;
+            cx.notify();
+        });
         cx.notify();
         self.reload_task = cx.spawn_in(window, async move |this, cx| {
             let result = runtime::run(async move {
@@ -413,7 +425,11 @@ impl DownloadView {
                             });
                             this.load = LoadState::Loaded;
                         }
-                        Err(err) => this.load = LoadState::Failed(err.to_string()),
+                        Err(err) => {
+                            this.list
+                                .update(cx, |state, _| state.delegate_mut().loading = false);
+                            this.load = LoadState::Failed(err.to_string());
+                        }
                     }
                     cx.notify();
                 });
@@ -566,7 +582,7 @@ impl DownloadView {
                         Button::new("reload-versions")
                             .icon(IconName::RefreshCw)
                             .tooltip("Reload versions")
-                            .disabled(matches!(self.load, LoadState::Loading))
+                            .loading(matches!(self.load, LoadState::Loading))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reload(window, cx);
                             })),
@@ -585,14 +601,17 @@ impl DownloadView {
             Status::Working { percent, .. } => *percent,
             _ => 0.,
         };
-        let status_line = match &self.status {
+        let (status_line, in_progress) = match &self.status {
             Status::Idle => match &self.load {
-                LoadState::Loading => "Loading versions...".to_owned(),
-                LoadState::Failed(err) => format!("Cannot load versions: {err}"),
-                _ => match selected {
-                    Some(row) => format!("{} ({})", row.id, row.released),
-                    None => format!("{count} versions"),
-                },
+                LoadState::Loading => ("Loading versions...".to_owned(), true),
+                LoadState::Failed(err) => (format!("Cannot load versions: {err}"), false),
+                _ => (
+                    match selected {
+                        Some(row) => format!("{} ({})", row.id, row.released),
+                        None => format!("{count} versions"),
+                    },
+                    false,
+                ),
             },
             Status::Working {
                 stage,
@@ -607,10 +626,10 @@ impl DownloadView {
                 if let Some(eta) = eta {
                     let _ = write!(line, " · {}", format_remaining(*eta));
                 }
-                line
+                (line, false)
             }
-            Status::Done { id } => format!("{id} installed"),
-            Status::Failed(err) => format!("Install failed: {err}"),
+            Status::Done { id } => (format!("{id} installed"), false),
+            Status::Failed(err) => (format!("Install failed: {err}"), false),
         };
 
         h_flex()
@@ -624,11 +643,14 @@ impl DownloadView {
                         this.child(Progress::new("install-progress").value(percent).w_full())
                     })
                     .when(!status_line.is_empty(), |this| {
-                        this.child(
-                            Label::new(status_line)
+                        this.child(if in_progress {
+                            working(status_line.clone(), cx).into_any_element()
+                        } else {
+                            Label::new(status_line.clone())
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground),
-                        )
+                                .text_color(cx.theme().muted_foreground)
+                                .into_any_element()
+                        })
                     }),
             )
             .child(

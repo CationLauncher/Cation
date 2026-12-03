@@ -21,7 +21,7 @@ use cation_core::launcher::{
 };
 use cation_core::net::auth::{self, LoginState};
 
-use super::shared::{JavaRevision, LoadState, RunRegistry, SelectItem};
+use super::shared::{JavaRevision, LoadState, RunRegistry, SelectItem, working};
 
 /// Home view state. Async results call `cx.notify()` after updating.
 pub struct HomeView {
@@ -225,6 +225,13 @@ impl HomeView {
     }
 
     fn login(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // A second click would start a second device-code flow.
+        if matches!(
+            self.login_state,
+            LoginState::Polling | LoginState::WaitingForUser { .. }
+        ) {
+            return;
+        }
         if !self.config.has_microsoft_client_id() {
             self.login_state = LoginState::Failed(format!(
                 "{} is not configured",
@@ -298,6 +305,9 @@ impl HomeView {
     }
 
     fn start_game(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if matches!(self.launch_state, LoadState::Loading) {
+            return;
+        }
         let Some(java) = self.selected_java(cx).cloned() else {
             self.launch_state = LoadState::Failed("No Java version selected".to_owned());
             cx.notify();
@@ -368,17 +378,69 @@ impl HomeView {
         });
     }
 
-    fn status_text(&self) -> String {
-        match &self.java_load {
-            LoadState::Loading => "Detecting Java...".to_owned(),
-            LoadState::Failed(err) => format!("Java detection failed: {err}"),
-            _ => match &self.launch_state {
-                LoadState::Loading => "Starting game...".to_owned(),
-                LoadState::Loaded => "Game started".to_owned(),
-                LoadState::Failed(err) => err.clone(),
-                LoadState::Idle => String::new(),
-            },
+    fn status(&self) -> (String, bool) {
+        status_line(&self.java_load, &self.launch_state)
+    }
+
+    /// The account row: login, the device code and its fallback link.
+    fn render_login(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = matches!(
+            self.login_state,
+            LoginState::Polling | LoginState::WaitingForUser { .. }
+        );
+        let mut row = h_flex().gap_2().child(
+            Button::new("login")
+                .label("Login")
+                .loading(busy)
+                .on_click(cx.listener(|this, _, window, cx| this.login(window, cx))),
+        );
+        match &self.login_state {
+            // The button is already spinning.
+            LoginState::Polling => {
+                row = row.child(
+                    Label::new("Waiting for Microsoft login...")
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .into_any_element(),
+                );
+            }
+            LoginState::WaitingForUser { user_code, .. } => {
+                row = row.child(Label::new(format!("Code: {user_code}")).into_any_element());
+            }
+            LoginState::Failed(err) => {
+                row = row.child(Label::new(format!("Login failed: {err}")).into_any_element());
+            }
+            LoginState::Idle | LoginState::Succeeded { .. } => {}
         }
+        // Manual fallback if the browser did not open.
+        if let LoginState::WaitingForUser {
+            verification_uri, ..
+        } = &self.login_state
+        {
+            let uri = verification_uri.clone();
+            row = row.child(
+                Button::new("open-link")
+                    .label("Open link")
+                    .on_click(move |_, _, cx| cx.open_url(&uri)),
+            );
+        }
+        div().h_8().child(row)
+    }
+}
+
+/// The line under the controls: work in flight, or what failed.
+///
+/// Detection outranks a launch: nothing can be launched before it ends.
+fn status_line(java_load: &LoadState, launch_state: &LoadState) -> (String, bool) {
+    match java_load {
+        LoadState::Loading => ("Detecting Java...".to_owned(), true),
+        LoadState::Failed(err) => (format!("Java detection failed: {err}"), false),
+        _ => match launch_state {
+            LoadState::Loading => ("Starting game...".to_owned(), true),
+            LoadState::Loaded => ("Game started".to_owned(), false),
+            LoadState::Failed(err) => (err.clone(), false),
+            LoadState::Idle => (String::new(), false),
+        },
     }
 }
 
@@ -399,28 +461,15 @@ fn instance_items(instances: &[PathBuf]) -> Vec<SelectItem> {
 
 impl Render for HomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Device code and profile name are shown separately.
-        let (ms_code, profile_name, device_uri) = match &self.login_state {
-            LoginState::Idle => (String::new(), String::new(), None),
-            LoginState::WaitingForUser {
-                user_code,
-                verification_uri,
-            } => (
-                format!("Code: {user_code}"),
-                String::new(),
-                Some(verification_uri.clone()),
-            ),
-            LoginState::Polling => (
-                "Waiting for Microsoft login...".to_owned(),
-                String::new(),
-                None,
-            ),
-            LoginState::Succeeded { profile } => (String::new(), profile.name.clone(), None),
-            LoginState::Failed(err) => (format!("Login failed: {err}"), String::new(), None),
+        let profile_name = match &self.login_state {
+            LoginState::Succeeded { profile } => profile.name.clone(),
+            _ => String::new(),
         };
         let is_offline = self.user_type == UserType::Legacy;
         let is_msa = self.user_type == UserType::Msa;
-        let status = self.status_text();
+        let (status, status_busy) = self.status();
+        let java_loading = matches!(self.java_load, LoadState::Loading);
+        let launch_busy = matches!(self.launch_state, LoadState::Loading);
 
         v_flex()
             .size_full()
@@ -434,7 +483,12 @@ impl Render for HomeView {
                 div()
                     .h_8()
                     .w_full()
-                    .child(Select::new(&self.java_state).placeholder("Java")),
+                    // An empty picker with no hint reads as "no Java here".
+                    .child(Select::new(&self.java_state).placeholder(if java_loading {
+                        "Detecting Java..."
+                    } else {
+                        "Java"
+                    })),
             )
             .child(
                 div()
@@ -456,36 +510,54 @@ impl Render for HomeView {
                         .child(Input::new(&self.username_state).w_full()),
                 )
             })
-            .when(is_msa, |this| {
-                let mut row = h_flex().gap_2().child(
-                    Button::new("login")
-                        .label("Login")
-                        .on_click(cx.listener(|this, _, window, cx| this.login(window, cx))),
-                );
-                if !ms_code.is_empty() {
-                    row = row.child(Label::new(ms_code));
-                }
-                // Manual fallback if the browser did not open.
-                if let Some(uri) = device_uri {
-                    row = row.child(
-                        Button::new("open-link")
-                            .label("Open link")
-                            .on_click(move |_, _, cx| cx.open_url(&uri)),
-                    );
-                }
-                this.child(div().h_8().child(row))
-            })
+            .when(is_msa, |this| this.child(self.render_login(cx)))
             .child(
                 div().h_8().child(
                     Button::new("start")
                         .primary()
                         .label("Start")
+                        .loading(launch_busy)
+                        // Nothing to start with until a runtime is found.
+                        .disabled(java_loading)
                         .on_click(cx.listener(|this, _, window, cx| this.start_game(window, cx))),
                 ),
             )
-            .when(!status.is_empty(), |this| this.child(Label::new(status)))
+            .when(!status.is_empty(), |this| {
+                this.child(if status_busy {
+                    working(status.clone(), cx).into_any_element()
+                } else {
+                    Label::new(status.clone()).into_any_element()
+                })
+            })
             .when(!profile_name.is_empty(), |this| {
                 this.child(Label::new(format!("Logged in as {profile_name}")))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // `gpui::test` shadows the std attribute through the glob imports above.
+    use super::{LoadState, status_line};
+
+    #[test]
+    fn detection_outranks_a_launch_while_both_run() {
+        let (text, busy) = status_line(&LoadState::Loading, &LoadState::Loading);
+        assert!(busy);
+        assert_eq!(text, "Detecting Java...");
+    }
+
+    #[test]
+    fn a_finished_launch_is_not_busy() {
+        let (text, busy) = status_line(&LoadState::Loaded, &LoadState::Loaded);
+        assert!(!busy, "a done launch must not keep a spinner turning");
+        assert_eq!(text, "Game started");
+    }
+
+    #[test]
+    fn a_failure_never_reads_as_work_in_flight() {
+        let (text, busy) = status_line(&LoadState::Failed("boom".to_owned()), &LoadState::Idle);
+        assert!(!busy);
+        assert_eq!(text, "Java detection failed: boom");
     }
 }

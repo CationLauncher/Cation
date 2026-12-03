@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use cation_core::java::{JavaArch, JavaInstallation, java_list, managed, runtime_root};
 
-use super::shared::{JavaRevision, LoadState, format_size, tag};
+use super::shared::{JavaRevision, LoadState, format_size, tag, working};
 
 /// Architecture as the JVM reports it.
 ///
@@ -123,8 +123,8 @@ pub struct JavaView {
     game_dir: PathBuf,
     list: Entity<ListState<JavaList>>,
     load: LoadState,
-    /// Set while a runtime is being removed.
-    busy: bool,
+    /// The runtime being removed, named for the status line.
+    deleting: Option<String>,
     /// Revision the rows were detected at.
     revision: u32,
     /// Bumped per detection, so an overtaken one cannot write back its rows.
@@ -141,6 +141,8 @@ struct JavaList {
     visible: Vec<JavaInstallation>,
     selected: Option<usize>,
     query: String,
+    /// Whether detection is running, as opposed to a delete.
+    loading: bool,
 }
 
 impl JavaList {
@@ -150,11 +152,13 @@ impl JavaList {
             visible: Vec::new(),
             selected: None,
             query: String::new(),
+            loading: false,
         }
     }
 
     fn set_rows(&mut self, rows: Vec<JavaInstallation>) {
         self.all = rows;
+        self.loading = false;
         self.apply();
     }
 
@@ -195,6 +199,10 @@ impl ListDelegate for JavaList {
 
     fn items_count(&self, _section: usize, _cx: &App) -> usize {
         self.visible.len()
+    }
+
+    fn loading(&self, _cx: &App) -> bool {
+        self.loading
     }
 
     fn set_selected_index(
@@ -260,7 +268,7 @@ impl JavaView {
             game_dir,
             list,
             load: LoadState::Idle,
-            busy: false,
+            deleting: None,
             revision: cx.global::<JavaRevision>().get(),
             generation: 0,
             reload_task: Task::ready(()),
@@ -276,12 +284,16 @@ impl JavaView {
     /// A detection in flight is cancelled, and the generation check drops its
     /// rows.
     pub fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy() {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.load = LoadState::Loading;
+        self.list.update(cx, |state, cx| {
+            state.delegate_mut().loading = true;
+            cx.notify();
+        });
         cx.notify();
         let game_dir = self.game_dir.clone();
         self.reload_task = cx.spawn_in(window, async move |this, cx| {
@@ -339,6 +351,10 @@ impl JavaView {
         self.list.read(cx).delegate().selected_row().cloned()
     }
 
+    fn busy(&self) -> bool {
+        self.deleting.is_some()
+    }
+
     fn notify(window: &mut Window, cx: &mut App, message: impl Into<SharedString>, error: bool) {
         let note = if error {
             Notification::error(message)
@@ -356,7 +372,7 @@ impl JavaView {
             JavaView::notify(window, cx, "Only managed runtimes can be deleted", true);
             return;
         };
-        if self.busy {
+        if self.busy() {
             return;
         }
         let label = full_name(&row);
@@ -396,7 +412,7 @@ impl JavaView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.busy = true;
+        self.deleting = Some(label.clone());
         cx.notify();
         self.delete_task = cx.spawn_in(window, async move |this, cx| {
             let root = runtime_root(&game_dir);
@@ -420,7 +436,7 @@ impl JavaView {
                 // The rows are stale either way: a failed delete may still have
                 // removed part of the tree.
                 let _ = this.update(app, |this, cx| {
-                    this.busy = false;
+                    this.deleting = None;
                     this.reload(window, cx);
                 });
             });
@@ -471,14 +487,27 @@ impl Render for JavaView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.selected(cx);
         let managed = selected.as_ref().is_some_and(JavaInstallation::is_managed);
-        let status = match &self.load {
-            LoadState::Loading => "Detecting Java runtimes...".to_owned(),
-            // The failure is shown in place of the list.
-            LoadState::Failed(_) => String::new(),
-            _ => {
-                let count = self.list.read(cx).delegate().visible.len();
-                format!("{count} runtimes")
-            }
+        // A delete outranks detection: detection runs again once it lands.
+        let status = match &self.deleting {
+            Some(label) => Some((format!("Deleting {label}..."), true)),
+            None => match &self.load {
+                LoadState::Loading => Some(("Detecting Java runtimes...".to_owned(), true)),
+                // The failure is shown in place of the list.
+                LoadState::Failed(_) => None,
+                _ => {
+                    let count = self.list.read(cx).delegate().visible.len();
+                    Some((format!("{count} runtimes"), false))
+                }
+            },
+        };
+        let detecting = matches!(self.load, LoadState::Loading);
+        let status_line = match status {
+            Some((text, true)) => working(text, cx).into_any_element(),
+            Some((text, false)) => Label::new(text)
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .into_any_element(),
+            None => div().into_any_element(),
         };
         // A failed detection is not an empty result, so it must not be rendered
         // as one.
@@ -526,12 +555,7 @@ impl Render for JavaView {
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .child(
-                        Label::new(status)
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .flex_1(),
-                    )
+                    .child(div().flex_1().child(status_line))
                     .child(
                         Button::new("open-runtime")
                             .icon(IconName::FolderOpen)
@@ -549,7 +573,8 @@ impl Render for JavaView {
                         Button::new("delete-java")
                             .icon(IconName::Delete)
                             .label("Delete")
-                            .disabled(!managed || self.busy)
+                            .loading(self.busy())
+                            .disabled(!managed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_delete(window, cx);
                             })),
@@ -558,8 +583,8 @@ impl Render for JavaView {
                         Button::new("refresh-java")
                             .icon(IconName::RefreshCw)
                             .tooltip("Detect again")
-                            .loading(self.busy)
-                            .disabled(matches!(self.load, LoadState::Loading))
+                            .loading(detecting)
+                            .disabled(self.busy())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reload(window, cx);
                             })),
