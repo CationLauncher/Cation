@@ -18,10 +18,10 @@ authors = ["Shatyuka"]
 
 [workspace.dependencies]
 # Applications depend on this single UI crate, pinned exactly.
-gpui-kit = "=0.11.0"
+gpui-kit = "=0.12.0"
 
 # Domain layer
-reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query", "native-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 smol = "2"
 futures-lite = "2"
@@ -47,7 +47,7 @@ tracing-subscriber = "0.3"
 
 # Windows only
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
 
 # Tests
 wiremock = "0.6"
@@ -77,7 +77,6 @@ gpui-pre-http-client = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 gpui-base = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 resvg = { opt-level = 3 }
