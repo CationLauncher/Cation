@@ -1,11 +1,14 @@
-//! State shared by the launch and download views.
+//! State and small renderable pieces shared by the views.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::label::Label;
 use gpui_kit::component::searchable_list::SearchableListItem;
+use gpui_kit::component::tag::{Tag, TagVariant};
+use gpui_kit::component::{ActiveTheme as _, ColorName, Sizable as _};
 use gpui_kit::*;
 use smol::process::Child;
 
@@ -151,6 +154,31 @@ impl JavaRevision {
     pub fn bump(&mut self) {
         self.0 = self.0.wrapping_add(1);
     }
+}
+
+/// A metadata tag for a list row: a soft pill, never a control.
+///
+/// The hue is the caller's: a field keeps one colour across rows, while a
+/// status tag takes the colour of the status it reports. Text colour and line
+/// height are set here because a label would otherwise paint its own.
+pub fn tag(label: impl Into<SharedString>, color: ColorName, cx: &App) -> Tag {
+    let text: SharedString = label.into();
+    let foreground = if cx.theme().is_dark() {
+        color.scale(300)
+    } else {
+        color.scale(600)
+    };
+    Tag::new()
+        .xsmall()
+        .rounded_full()
+        .with_variant(TagVariant::Color(color))
+        .child(
+            Label::new(text.clone())
+                // The text is the id, so two tags in a row must differ.
+                .id(text)
+                .line_height(relative(1.25))
+                .text_color(foreground),
+        )
 }
 
 /// Select item with a display label separate from its value.

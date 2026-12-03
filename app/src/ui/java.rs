@@ -8,14 +8,13 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use cation_core::java::{JavaArch, JavaInstallation, java_list, managed, runtime_root};
 
-use super::shared::{JavaRevision, LoadState, format_size};
+use super::shared::{JavaRevision, LoadState, format_size, tag};
 
 /// Architecture as the JVM reports it.
 ///
@@ -65,16 +64,13 @@ fn error_panel(err: &str, cx: &mut Context<JavaView>) -> AnyElement {
         .into_any_element()
 }
 
-/// Title line: the Java the runtime provides.
-///
-/// The kind of runtime is a tag beside the title, so the title is the version
-/// alone.
+/// Title line: the Java the runtime provides, its kind being a tag.
 fn title(row: &JavaInstallation) -> &str {
     &row.version.version_raw
 }
 
-/// The runtime named in full, for the places that render no tags: the delete
-/// prompt and the accessible name of a row.
+/// The runtime named in full, where no tags render: the delete prompt and a
+/// row's accessible name.
 fn full_name(row: &JavaInstallation) -> String {
     format!("{} {}", row.kind(), title(row))
 }
@@ -95,6 +91,13 @@ fn search_text(row: &JavaInstallation) -> String {
     .to_lowercase()
 }
 
+/// The hue of each Java tag, so a fact keeps its colour on every row.
+const KIND_COLOR: ColorName = ColorName::Blue;
+const VENDOR_COLOR: ColorName = ColorName::Purple;
+const ARCH_COLOR: ColorName = ColorName::Cyan;
+const MANAGED_COLOR: ColorName = ColorName::Green;
+const LICENSED_COLOR: ColorName = ColorName::Amber;
+
 /// Kind, vendor, architecture and ownership, as tags under the title.
 ///
 /// Kept on one clipped row: the list measures a row at its narrowest, and a
@@ -104,31 +107,16 @@ fn tags(row: &JavaInstallation, cx: &App) -> impl IntoElement {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .gap_2()
-        .child(tag(row.kind(), cx))
-        .child(tag(row.version.vendor_raw.clone(), cx))
-        .child(tag(arch_label(row).to_owned(), cx))
+        .gap_1p5()
+        .child(tag(row.kind(), KIND_COLOR, cx))
+        .child(tag(row.version.vendor_raw.clone(), VENDOR_COLOR, cx))
+        .child(tag(arch_label(row).to_owned(), ARCH_COLOR, cx))
         .when(row.is_managed(), |this| {
-            this.child(tag("Managed", cx).with_variant(TagVariant::Success))
+            this.child(tag("Managed", MANAGED_COLOR, cx))
         })
         .when(row.version.is_commercial_oracle(), |this| {
-            this.child(tag("Licensed", cx).with_variant(TagVariant::Warning))
+            this.child(tag("Licensed", LICENSED_COLOR, cx))
         })
-}
-
-/// One quiet label: an outline rather than a filled chip, so it reads as
-/// metadata and not as something to click.
-fn tag(label: impl Into<SharedString>, cx: &App) -> Tag {
-    let label: SharedString = label.into();
-    Tag::new()
-        .xsmall()
-        .outline()
-        .px_1p5()
-        .py_0()
-        .rounded(px(3.))
-        .border_color(cx.theme().border)
-        .text_color(cx.theme().muted_foreground)
-        .child(Label::new(label.clone()).id(label))
 }
 
 pub struct JavaView {
@@ -583,7 +571,10 @@ impl Render for JavaView {
 #[cfg(test)]
 mod tests {
     // `gpui::test` shadows the std attribute through the glob imports above.
-    use super::{JavaInstallation, JavaList, PathBuf, arch_label, full_name, search_text, title};
+    use super::{
+        ARCH_COLOR, JavaInstallation, JavaList, KIND_COLOR, LICENSED_COLOR, MANAGED_COLOR, PathBuf,
+        VENDOR_COLOR, arch_label, full_name, search_text, title,
+    };
     use cation_core::java::JavaVersion;
 
     fn runtime(path: &str, version: &str, vendor: &str) -> JavaInstallation {
@@ -682,6 +673,20 @@ mod tests {
         list.apply();
         assert_eq!(list.visible.len(), 0);
         assert_eq!(list.selected, None);
+    }
+
+    #[test]
+    fn each_field_wears_its_own_hue() {
+        let hues = [
+            KIND_COLOR,
+            VENDOR_COLOR,
+            ARCH_COLOR,
+            MANAGED_COLOR,
+            LICENSED_COLOR,
+        ];
+        for (index, hue) in hues.iter().enumerate() {
+            assert!(!hues[index + 1..].contains(hue), "{hue:?} labels two facts");
+        }
     }
 
     #[test]

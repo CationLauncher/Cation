@@ -9,7 +9,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -21,7 +20,7 @@ use cation_core::launcher::{
 use cation_core::net::minecraft::version_manifest;
 use cation_core::net::runtime;
 
-use super::shared::{LoadState, Rate, format_remaining, format_speed, remaining};
+use super::shared::{LoadState, Rate, format_remaining, format_speed, remaining, tag};
 
 /// One row of the version list.
 #[derive(Debug, Clone)]
@@ -68,6 +67,17 @@ impl VersionKind {
             Self::AprilFools => "April Fools",
             Self::OldBeta => "Old Beta",
             Self::OldAlpha => "Old Alpha",
+        }
+    }
+
+    /// The tag's hue. Only the two legacy kinds share one, both being history.
+    fn color(self) -> ColorName {
+        match self {
+            Self::Release => ColorName::Green,
+            Self::Snapshot => ColorName::Amber,
+            Self::Prerelease => ColorName::Blue,
+            Self::AprilFools => ColorName::Fuchsia,
+            Self::OldBeta | Self::OldAlpha => ColorName::Gray,
         }
     }
 }
@@ -295,7 +305,7 @@ impl ListDelegate for VersionList {
                         .child(
                             h_flex()
                                 .gap_2()
-                                .child(Tag::new().child(Label::new(row.kind.label()).text_xs()))
+                                .child(tag(row.kind.label(), row.kind.color(), cx))
                                 .child(
                                     Label::new(row.released.clone())
                                         .text_xs()
@@ -736,6 +746,26 @@ mod tests {
             VersionKind::classify("1.21", "release", &at("2024-06-13T00:00:00Z")),
             VersionKind::Release
         );
+    }
+
+    #[test]
+    fn every_modern_kind_wears_its_own_hue() {
+        use super::VersionKind::{AprilFools, OldAlpha, OldBeta, Prerelease, Release, Snapshot};
+
+        let modern = [Release, Snapshot, Prerelease, AprilFools];
+        for (index, kind) in modern.iter().enumerate() {
+            for other in &modern[index + 1..] {
+                assert_ne!(
+                    kind.color(),
+                    other.color(),
+                    "{kind:?} and {other:?} share a hue"
+                );
+            }
+        }
+        for kind in modern {
+            assert_ne!(kind.color(), OldBeta.color(), "{kind:?} reads as history");
+        }
+        assert_eq!(OldBeta.color(), OldAlpha.color());
     }
 
     #[test]

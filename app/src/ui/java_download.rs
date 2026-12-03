@@ -11,7 +11,6 @@ use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
-use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,7 +22,7 @@ use cation_core::net::jobs::OnProgress;
 
 use super::shared::{
     JavaRevision, LoadState, Rate, SelectItem, format_remaining, format_size, format_speed,
-    remaining,
+    remaining, tag,
 };
 
 pub struct JavaDownloadView {
@@ -176,18 +175,14 @@ impl ListDelegate for JavaDownloadList {
                         .child(
                             h_flex()
                                 .gap_2()
+                                .when(offer.installed, |this| {
+                                    this.child(tag("Installed", ColorName::Green, cx))
+                                })
                                 .child(
                                     Label::new(format_size(offer.size))
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground),
-                                )
-                                .when(offer.installed, |this| {
-                                    this.child(
-                                        Tag::new()
-                                            .with_variant(TagVariant::Success)
-                                            .child(Label::new("Installed").text_xs()),
-                                    )
-                                }),
+                                ),
                         ),
                 ),
         )
