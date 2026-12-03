@@ -598,7 +598,10 @@ mod tests {
     fn rows() -> Vec<JavaInstallation> {
         let mut jdk = runtime("/jdk-21/bin", "21.0.1", "Microsoft");
         jdk.jdk = true;
-        vec![jdk, runtime("/jre-8/bin", "1.8.0_202", "Oracle Corporation")]
+        vec![
+            jdk,
+            runtime("/jre-8/bin", "1.8.0_202", "Oracle Corporation"),
+        ]
     }
 
     fn paths(list: &JavaList) -> Vec<String> {
