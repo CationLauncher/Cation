@@ -3,14 +3,23 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-/// Resolves `entry` below `base`, refusing absolute paths and `..`.
+/// Resolves `entry` below `base`, refusing empty, absolute and `..` entries.
+///
+/// Every installer writes archive entries and manifest paths through here, so
+/// the rule is stated once: a `Normal` component extends the path, `.` is kept
+/// as written, and anything that could climb out of `base` is refused.
+///
+/// An empty entry has no components at all, so it is refused: joining it would
+/// name `base` itself and a write would land on the directory. `.` is a path and
+/// resolves to the same place, but it is what archives contain for their root,
+/// so it is allowed and dropped by the join.
 pub fn join_below(base: &Path, entry: &Path) -> Option<PathBuf> {
     if entry.as_os_str().is_empty() || entry.is_absolute() {
         return None;
     }
     entry
         .components()
-        .all(|component| matches!(component, Component::Normal(_)))
+        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
         .then(|| base.join(entry))
 }
 
@@ -121,11 +130,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn absolute_and_parent_entries_are_refused() {
+    fn only_entries_that_stay_below_the_base_are_joined() {
         let base = Path::new("/rt");
-        assert!(join_below(base, Path::new("bin/java")).is_some());
-        assert!(join_below(base, Path::new("../escape")).is_none());
-        assert!(join_below(base, Path::new("/abs")).is_none());
+        assert_eq!(
+            join_below(base, Path::new("bin/java")),
+            Some(Path::new("/rt/bin/java").to_path_buf())
+        );
+        // `.` is kept as written: joining it cannot leave the base.
+        assert_eq!(
+            join_below(base, Path::new("./bin/java")),
+            Some(Path::new("/rt/./bin/java").to_path_buf())
+        );
+        // A bare `.` names the base itself. Archives carry it for their root
+        // directory, so it is allowed; an empty entry has no components and is
+        // not a path at all, which is why it is not.
+        assert_eq!(
+            join_below(base, Path::new(".")),
+            Some(Path::new("/rt/.").to_path_buf())
+        );
+        for entry in ["", "..", "../escape", "a/../../b", "/abs"] {
+            assert!(
+                join_below(base, Path::new(entry)).is_none(),
+                "{entry:?} must not resolve below the base"
+            );
+        }
+    }
+
+    /// A drive letter is a root marker on Windows, so such an entry names its
+    /// own root and cannot be joined below anything.
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_letter_entry_is_refused() {
+        let base = Path::new(r"C:\rt");
+        assert!(join_below(base, Path::new("C:/abs")).is_none());
+        assert!(join_below(base, Path::new(r"D:\outside")).is_none());
     }
 
     #[test]

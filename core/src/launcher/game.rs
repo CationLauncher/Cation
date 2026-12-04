@@ -1,7 +1,7 @@
 //! Launch arguments, classpath, and JVM startup.
 
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::config::{LAUNCHER_NAME, LAUNCHER_VERSION};
 use crate::launcher::instance::ensure_work_dirs;
@@ -487,7 +487,7 @@ fn extract_natives(
         if name.starts_with("META-INF/") || excludes.iter().any(|e| name.starts_with(e)) {
             continue;
         }
-        let Some(destination) = safe_destination(natives_path, &name) else {
+        let Some(destination) = crate::java::fs::join_below(natives_path, Path::new(&name)) else {
             return Err(LaunchError::UnsafePath(name));
         };
         if destination.exists() {
@@ -504,21 +504,6 @@ fn extract_natives(
         std::io::copy(&mut entry, &mut out)?;
     }
     Ok(())
-}
-
-/// Rejects absolute paths, `..`, and drive prefixes to keep extraction in `natives`.
-fn safe_destination(base: &Path, entry_name: &str) -> Option<PathBuf> {
-    let relative = Path::new(entry_name);
-    if relative.is_absolute() {
-        return None;
-    }
-    if !relative
-        .components()
-        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
-    {
-        return None;
-    }
-    Some(base.join(relative))
 }
 
 /// Starts the JVM process.
@@ -695,14 +680,6 @@ mod tests {
         };
         assert!(!match_rules(std::slice::from_ref(&rule), &[], &host()).unwrap());
         assert!(match_rules(&[rule], &["is_demo_user"], &host()).unwrap());
-    }
-
-    #[test]
-    fn rejects_zip_slip_paths() {
-        assert!(safe_destination(Path::new("/natives"), "lib/x.dll").is_some());
-        assert!(safe_destination(Path::new("/natives"), "../evil.dll").is_none());
-        assert!(safe_destination(Path::new("/natives"), "/tmp/evil.dll").is_none());
-        assert!(safe_destination(Path::new("/natives"), "a/../../evil.dll").is_none());
     }
 
     #[test]

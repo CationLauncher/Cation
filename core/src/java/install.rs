@@ -96,7 +96,7 @@ async fn install_into(
     let mut dirs = Vec::new();
 
     for (path, file) in &manifest.files {
-        let target = safe_destination(install_root, path)
+        let target = fs::join_below(install_root, Path::new(path))
             .ok_or_else(|| JavaInstallError::UnsafePath(path.clone()))?;
         if local
             .get(path.as_str())
@@ -274,7 +274,7 @@ fn set_executables(install_root: &Path, manifest: &RuntimeManifest) -> std::io::
         if !file.is_file() || !file.executable {
             continue;
         }
-        let Some(target) = safe_destination(install_root, path) else {
+        let Some(target) = fs::join_below(install_root, Path::new(path)) else {
             continue;
         };
         let Ok(metadata) = std::fs::metadata(&target) else {
@@ -352,21 +352,6 @@ fn resolve(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Rejects absolute paths and `..`, keeping every write inside the root.
-fn safe_destination(base: &Path, entry: &str) -> Option<PathBuf> {
-    let relative = Path::new(entry);
-    if relative.is_absolute() {
-        return None;
-    }
-    if !relative
-        .components()
-        .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
-    {
-        return None;
-    }
-    Some(base.join(relative))
-}
-
 /// Path of the digest cache kept beside an installed runtime.
 fn cache_path(install_root: &Path) -> PathBuf {
     let name = install_root
@@ -389,7 +374,7 @@ fn write_cache(install_root: &Path, manifest: &RuntimeManifest) -> std::io::Resu
     use std::fmt::Write as _;
     let mut text = String::new();
     for path in manifest.files.keys() {
-        let Some(target) = safe_destination(install_root, path) else {
+        let Some(target) = fs::join_below(install_root, Path::new(path)) else {
             continue;
         };
         let Ok(metadata) = std::fs::symlink_metadata(&target) else {
@@ -471,18 +456,6 @@ mod tests {
             executable,
             target: None,
         }
-    }
-
-    #[test]
-    fn absolute_and_parent_paths_are_refused() {
-        let base = Path::new("/rt");
-        assert!(safe_destination(base, "/etc/passwd").is_none());
-        assert!(safe_destination(base, "../out").is_none());
-        assert!(safe_destination(base, "a/../../b").is_none());
-        assert_eq!(
-            safe_destination(base, "bin/java"),
-            Some(Path::new("/rt/bin/java").to_path_buf())
-        );
     }
 
     #[test]
