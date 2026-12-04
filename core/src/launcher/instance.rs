@@ -2,6 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use jiff::Timestamp;
+
+use crate::models::minecraft::Client;
+
 /// Platform-specific default .minecraft path.
 pub fn minecraft_path() -> PathBuf {
     if cfg!(target_os = "macos") {
@@ -19,51 +23,42 @@ pub fn minecraft_path() -> PathBuf {
     }
 }
 
-/// Whether `<mc>/versions/<id>/<id>.json` and `<id>.jar` both exist.
-pub fn is_installed(root: &Path, id: &str) -> bool {
-    let dir = root.join("versions").join(id);
-    dir.join(format!("{id}.json")).is_file() && dir.join(format!("{id}.jar")).is_file()
-}
-
-/// Scans `<mc>/versions/*` directories containing both `<name>.json` and `<name>.jar`.
-pub fn discover_instances(root: &Path) -> Vec<PathBuf> {
-    let versions = root.join("versions");
-    let Ok(entries) = std::fs::read_dir(&versions) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if !path.is_dir() {
-                return None;
-            }
-            let name = path.file_name()?.to_str()?;
-            is_installed(root, name).then_some(path)
-        })
-        .collect()
+/// The version JSON of an instance, or `None` when it cannot be read as one.
+fn version_document(dir: &Path, name: &str) -> Option<Client> {
+    std::fs::read(dir.join(format!("{name}.json")))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 /// State of an instance directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstanceHealth {
+    /// Both files are there and the JSON parses as a version document.
     Ok,
+    /// One of `<name>.json` and `<name>.jar` is missing.
     MissingFiles,
+    /// The JSON is there but cannot be read as a version document, which is
+    /// what a launch reads it as.
     Unreadable,
 }
 
-/// One directory under `<mc>/versions/`.
+/// One directory under `<mc>/versions/`, with what its files and version JSON
+/// say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceInfo {
     pub path: PathBuf,
     pub name: String,
     pub health: InstanceHealth,
-    pub size: u64,
     pub has_json: bool,
     pub has_jar: bool,
+    /// `releaseTime`. A version assembled locally may not name one.
+    pub released: Option<Timestamp>,
+    /// Top-level `type`, empty when the JSON names none.
+    pub kind: String,
 }
 
-/// Lists every directory under `<mc>/versions/`, including incomplete ones.
+/// Lists every directory under `<mc>/versions/`, including incomplete ones,
+/// newest release first.
 pub fn list_instances(root: &Path) -> Vec<InstanceInfo> {
     let versions = root.join("versions");
     let Ok(entries) = std::fs::read_dir(&versions) else {
@@ -88,15 +83,19 @@ pub fn list_instances(root: &Path) -> Vec<InstanceInfo> {
         }
         let has_json = path.join(format!("{name}.json")).is_file();
         let has_jar = path.join(format!("{name}.jar")).is_file();
+        // The document a launch reads decides whether this instance is readable.
+        let document = version_document(&path, &name);
         let health = if !has_json || !has_jar {
             InstanceHealth::MissingFiles
-        } else if !is_json_valid(&path.join(format!("{name}.json"))) {
+        } else if document.is_none() {
             InstanceHealth::Unreadable
         } else {
             InstanceHealth::Ok
         };
+        let document = document.unwrap_or_default();
         result.push(InstanceInfo {
-            size: instance_size(&path),
+            released: document.release_time,
+            kind: document.kind,
             path,
             name,
             health,
@@ -104,26 +103,34 @@ pub fn list_instances(root: &Path) -> Vec<InstanceInfo> {
             has_jar,
         });
     }
-    result.sort_by(|a, b| a.name.cmp(&b.name));
+    sort_newest_first(&mut result);
     result
 }
 
-/// Total size of a directory and everything under it.
-pub fn instance_size(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .map(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                instance_size(&path)
-            } else {
-                entry.metadata().map_or(0, |meta| meta.len())
-            }
-        })
-        .sum()
+/// The instances worth offering a launch: both files present and a version
+/// document this launcher can read.
+///
+/// Readable is not the same as launchable — a document can parse and still name
+/// nothing to run — but a directory that fails here cannot be launched at all.
+/// Everything else is still listed by [`list_instances`], which is where a broken
+/// instance is named and explained.
+pub fn discover_instances(root: &Path) -> Vec<InstanceInfo> {
+    list_instances(root)
+        .into_iter()
+        .filter(|instance| instance.health == InstanceHealth::Ok)
+        .collect()
+}
+
+/// Newest release first.
+///
+/// A version that names no date cannot be placed on that timeline, so it follows
+/// the dated ones, by name.
+fn sort_newest_first(rows: &mut [InstanceInfo]) {
+    rows.sort_by(|a, b| {
+        b.released
+            .cmp(&a.released)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 /// Creates the game folders needed before the first launch.
@@ -131,46 +138,83 @@ pub fn ensure_work_dirs(instance: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(instance.join("server-resource-packs"))
 }
 
-fn is_json_valid(path: &Path) -> bool {
-    std::fs::read(path)
-        .is_ok_and(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).is_ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn only_complete_versions_are_installed() {
-        let temp = std::env::temp_dir().join(format!("cation-installed-{}", std::process::id()));
+    fn only_instances_the_launcher_can_read_are_discovered() {
+        let temp = std::env::temp_dir().join(format!("cation-discover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
-        let complete = temp.join("versions/1.21");
-        std::fs::create_dir_all(&complete).unwrap();
-        std::fs::write(complete.join("1.21.json"), "{}").unwrap();
-        assert!(
-            !is_installed(&temp, "1.21"),
-            "a missing jar is not an install"
-        );
-        std::fs::write(complete.join("1.21.jar"), "").unwrap();
-        assert!(is_installed(&temp, "1.21"));
+        let write = |name: &str, json: &str, jar: bool| {
+            let dir = temp.join("versions").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+            if jar {
+                std::fs::write(dir.join(format!("{name}.jar")), b"jar").unwrap();
+            }
+        };
+        write("1.21", r#"{"type":"release"}"#, true);
+        // No jar: a half-installed version.
+        write("no-jar", "{}", false);
+        // Both files, but the document a launch reads does not parse.
+        write("unreadable", "not json", true);
+        // A half-state left by a two-step rename.
+        std::fs::create_dir_all(temp.join("versions/.Foo.rename-123.tmp")).unwrap();
+        std::fs::write(
+            temp.join("versions/.Foo.rename-123.tmp/.Foo.rename-123.tmp.json"),
+            "{}",
+        )
+        .unwrap();
+
+        let found = discover_instances(&temp);
+        let names: Vec<&str> = found.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["1.21"], "only a launchable instance is offered");
+
+        // Nothing is hidden from the tab that explains it.
+        let listed = list_instances(&temp);
+        let names: Vec<&str> = listed.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["1.21", "no-jar", "unreadable"]);
+
         let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]
-    fn discovers_only_complete_instances() {
-        let temp = std::env::temp_dir().join(format!("cation-discover-{}", std::process::id()));
+    fn newest_release_comes_first_and_undated_instances_follow() {
+        let temp = std::env::temp_dir().join(format!("cation-order-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp);
-        let complete = temp.join("versions/1.21");
-        let incomplete = temp.join("versions/broken");
-        let _ = std::fs::create_dir_all(&complete);
-        let _ = std::fs::create_dir_all(&incomplete);
-        let _ = std::fs::write(complete.join("1.21.json"), "{}");
-        let _ = std::fs::write(complete.join("1.21.jar"), "");
-        let _ = std::fs::write(incomplete.join("broken.json"), "{}");
+        let write = |name: &str, json: &str, jar: bool| {
+            let dir = temp.join("versions").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{name}.json")), json).unwrap();
+            if jar {
+                std::fs::write(dir.join(format!("{name}.jar")), b"jar").unwrap();
+            }
+        };
+        write(
+            "1.20.1",
+            r#"{"id":"1.20.1","type":"release","releaseTime":"2023-06-12T13:25:51+00:00"}"#,
+            true,
+        );
+        write(
+            "1.21",
+            r#"{"id":"1.21","type":"release","releaseTime":"2024-06-13T10:00:00+00:00"}"#,
+            true,
+        );
+        // Neither a date nor a type: an instance someone assembled by hand.
+        write("custom", r#"{"id":"custom","mainClass":"Main"}"#, true);
+        // Both files, but unreadable: discovered by nobody, listed by everyone.
+        write("broken", "not json", true);
 
         let found = discover_instances(&temp);
-        assert_eq!(found.len(), 1);
-        assert!(found[0].ends_with("1.21"));
+        let names: Vec<&str> = found.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["1.21", "1.20.1", "custom"]);
+        assert_eq!(found[0].released, "2024-06-13T10:00:00Z".parse().ok());
+        assert_eq!(found[1].kind, "release");
+        assert!(
+            found[2].kind.is_empty(),
+            "a document that names no type has none"
+        );
         let _ = std::fs::remove_dir_all(&temp);
     }
 
@@ -186,7 +230,11 @@ mod tests {
         for dir in [&complete, &missing, &bad, &temp_name] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(complete.join("1.21.json"), "{}").unwrap();
+        std::fs::write(
+            complete.join("1.21.json"),
+            r#"{"type":"release","releaseTime":"2024-06-13T10:00:00+00:00"}"#,
+        )
+        .unwrap();
         std::fs::write(complete.join("1.21.jar"), b"jar").unwrap();
         std::fs::write(missing.join("no-jar.json"), "{}").unwrap();
         std::fs::write(bad.join("bad.json"), "not json").unwrap();
@@ -198,7 +246,37 @@ mod tests {
         assert_eq!(by_name("1.21").health, InstanceHealth::Ok);
         assert_eq!(by_name("no-jar").health, InstanceHealth::MissingFiles);
         assert_eq!(by_name("bad").health, InstanceHealth::Unreadable);
-        assert!(by_name("1.21").size >= 3);
+        // The dated one leads; the undated ones follow, by name.
+        let names: Vec<&str> = list.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["1.21", "bad", "no-jar"]);
+        assert_eq!(by_name("bad").released, None);
+        assert_eq!(by_name("bad").kind, "");
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn two_versions_published_at_the_same_moment_are_ordered_by_name() {
+        let temp = std::env::temp_dir().join(format!("cation-tie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        let released = "2024-06-13T10:00:00+00:00";
+        for name in ["b-modpack", "a-modpack"] {
+            let dir = temp.join("versions").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.json")),
+                format!(r#"{{"id":"{name}","type":"release","releaseTime":"{released}"}}"#),
+            )
+            .unwrap();
+            std::fs::write(dir.join(format!("{name}.jar")), b"jar").unwrap();
+        }
+
+        // Two instances of one release share its date, so the name decides.
+        let names: Vec<String> = discover_instances(&temp)
+            .into_iter()
+            .map(|instance| instance.name)
+            .collect();
+        assert_eq!(names, ["a-modpack", "b-modpack"]);
 
         let _ = std::fs::remove_dir_all(&temp);
     }

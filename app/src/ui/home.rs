@@ -3,13 +3,12 @@
 //! Provides Java / instance / account selection, offline username input, login and
 //! launch controls, and the device code and profile display.
 
-use std::path::PathBuf;
-
 use cation_core::config::AppConfig;
 use cation_core::models::{MinecraftProfile, UserType};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,35 +16,41 @@ use gpui_kit::*;
 
 use cation_core::java::JavaInstallation;
 use cation_core::launcher::{
-    HostInfo, LaunchRequest, discover_instances, launch as launch_game, minecraft_path,
+    HostInfo, InstanceInfo, LaunchRequest, discover_instances, launch as launch_game,
+    minecraft_path,
 };
 use cation_core::net::auth::{self, LoginState};
 
-use super::shared::{JavaRevision, LoadState, RunRegistry, SelectItem, working};
+use super::shared::{JavaRevision, LoadState, RunRegistry, SelectItem, tag, working};
+use super::version::{VersionKind, kind_of};
 
 /// Home view state. Async results call `cx.notify()` after updating.
 pub struct HomeView {
     config: AppConfig,
 
     java_state: Entity<SelectState<Vec<SelectItem>>>,
-    instance_state: Entity<SelectState<Vec<SelectItem>>>,
+    instance_state: Entity<SelectState<Vec<InstanceItem>>>,
     user_type_state: Entity<SelectState<Vec<SelectItem>>>,
     username_state: Entity<InputState>,
 
     java_versions: Vec<JavaInstallation>,
-    game_instances: Vec<PathBuf>,
+    game_instances: Vec<InstanceInfo>,
     user_type: UserType,
     username: String,
 
     login_state: LoginState,
     java_load: LoadState,
     launch_state: LoadState,
+    /// Whether an instance scan is in flight. A scan has no failure to report:
+    /// an unreadable game directory is an empty list.
+    instances_loading: bool,
     /// Device-code verification URL already opened in the browser.
     opened_device_uri: Option<String>,
     /// Revision the Java list was detected at.
     java_revision: u32,
 
     _subscriptions: Vec<Subscription>,
+    instance_task: Task<()>,
     java_task: Task<()>,
     login_task: Task<()>,
     launch_task: Task<()>,
@@ -53,14 +58,9 @@ pub struct HomeView {
 
 impl HomeView {
     pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        // Build the instance list up front.
-        let root = config.minecraft_path.clone().unwrap_or_else(minecraft_path);
-        let instances = discover_instances(&root);
-        let instance_items = instance_items(&instances);
-
         let java_state = cx.new(|cx| SelectState::new(Vec::<SelectItem>::new(), None, window, cx));
         let instance_state =
-            cx.new(|cx| SelectState::new(instance_items, Some(IndexPath::default()), window, cx));
+            cx.new(|cx| SelectState::new(Vec::<InstanceItem>::new(), None, window, cx));
         let user_type_state = cx.new(|cx| {
             SelectState::new(
                 vec![
@@ -109,52 +109,71 @@ impl HomeView {
             user_type_state,
             username_state,
             java_versions: Vec::new(),
-            game_instances: instances,
+            game_instances: Vec::new(),
             user_type: UserType::Msa,
             username: "shatyuka".to_owned(),
             login_state: LoginState::Idle,
             java_load: LoadState::Loading,
             launch_state: LoadState::Idle,
+            instances_loading: true,
             opened_device_uri: None,
             java_revision: cx.global::<JavaRevision>().get(),
             _subscriptions: subscriptions,
+            instance_task: Task::ready(()),
             java_task: Task::ready(()),
             login_task: Task::ready(()),
             launch_task: Task::ready(()),
         };
+        view.reload_instances(window, cx);
         view.start_java_probe(window, cx);
         view
     }
 
     /// Re-scans the game directory, keeping the current selection when it still
     /// exists. Called when the download tab may have installed a version.
+    ///
+    /// The scan reads a version JSON per instance, so it runs off the UI thread.
     pub fn reload_instances(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self
             .config
             .minecraft_path
             .clone()
             .unwrap_or_else(minecraft_path);
-        let instances = discover_instances(&root);
+        self.instances_loading = true;
+        cx.notify();
+        self.instance_task = cx.spawn_in(window, async move |this, cx| {
+            let instances = cx
+                .background_spawn(async move { discover_instances(&root) })
+                .await;
+            let _ = cx.update(|window, app| {
+                let _ = this.update(app, |this, cx| this.set_instances(instances, window, cx));
+            });
+        });
+    }
+
+    fn set_instances(
+        &mut self,
+        instances: Vec<InstanceInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.instances_loading = false;
+        cx.notify();
+        // An unchanged scan leaves the picker, and its selection, alone.
         if instances == self.game_instances {
             return;
         }
-        let previous = self
-            .instance_state
-            .read(cx)
-            .selected_value()
-            .cloned()
-            .unwrap_or_default();
-        let items = instance_items(&instances);
-        let selected = instances
-            .iter()
-            .position(|path| path.display().to_string() == previous)
-            .or(if instances.is_empty() { None } else { Some(0) });
+        let items = instances.iter().map(InstanceItem::new).collect();
+        let has_instances = !instances.is_empty();
         self.game_instances = instances;
         self.instance_state.update(cx, |state, cx| {
+            // `set_items` keeps a selection the new list still holds.
             state.set_items(items, window, cx);
-            state.set_selected_index(selected.map(IndexPath::new), window, cx);
+            // The newest instance is the one nobody has to scroll to find.
+            if has_instances && state.selected_index(cx).is_none() {
+                state.set_selected_index(Some(IndexPath::default()), window, cx);
+            }
         });
-        cx.notify();
     }
 
     /// Probes again when a runtime was installed or removed elsewhere.
@@ -217,11 +236,11 @@ impl HomeView {
             .find(|java| java.java_bin().display().to_string() == path)
     }
 
-    fn selected_instance(&self, cx: &App) -> Option<&PathBuf> {
+    fn selected_instance(&self, cx: &App) -> Option<&InstanceInfo> {
         let path = self.instance_state.read(cx).selected_value()?.clone();
         self.game_instances
             .iter()
-            .find(|p| p.display().to_string() == path)
+            .find(|instance| instance.path.display().to_string() == path)
     }
 
     fn login(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -318,7 +337,10 @@ impl HomeView {
             cx.notify();
             return;
         };
-        let Some(instance) = self.selected_instance(cx).cloned() else {
+        let Some(instance) = self
+            .selected_instance(cx)
+            .map(|instance| instance.path.clone())
+        else {
             self.launch_state = LoadState::Failed("No game instance selected".to_owned());
             cx.notify();
             return;
@@ -449,19 +471,67 @@ fn status_line(java_load: &LoadState, launch_state: &LoadState) -> (String, bool
     }
 }
 
-/// Select items for the discovered instances, labelled by directory name.
-fn instance_items(instances: &[PathBuf]) -> Vec<SelectItem> {
-    instances
-        .iter()
-        .map(|path| {
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default()
-                .to_owned();
-            SelectItem::new(path.display().to_string(), name)
-        })
-        .collect()
+/// A game instance in the picker: the directory name, with the kind of version
+/// it holds as a tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InstanceItem {
+    value: String,
+    name: String,
+    kind: Option<VersionKind>,
+}
+
+impl InstanceItem {
+    fn new(instance: &InstanceInfo) -> Self {
+        Self {
+            value: instance.path.display().to_string(),
+            name: instance.name.clone(),
+            kind: kind_of(&instance.name, &instance.kind, instance.released.as_ref()),
+        }
+    }
+
+    fn kind_label(&self) -> &'static str {
+        self.kind.map_or("", VersionKind::label)
+    }
+}
+
+impl SearchableListItem for InstanceItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.name.clone().into()
+    }
+
+    /// The row: the name, with its kind beside it as a tag.
+    fn render(&self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            // The name gives way first: the tag is short and has to stay whole.
+            .child(
+                Label::new(self.name.clone())
+                    .font_medium()
+                    .truncate()
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .when_some(self.kind, |this, kind| {
+                this.child(tag(kind.label(), kind.color(), cx))
+            })
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+
+    /// The name to type, or the kind: a row is also its tag.
+    fn matches(&self, query: &str) -> bool {
+        self.name.to_lowercase().contains(&query.to_lowercase())
+            || self
+                .kind_label()
+                .to_lowercase()
+                .contains(&query.to_lowercase())
+    }
 }
 
 impl Render for HomeView {
@@ -475,6 +545,12 @@ impl Render for HomeView {
         let (status, status_busy) = self.status();
         let java_loading = matches!(self.java_load, LoadState::Loading);
         let launch_busy = matches!(self.launch_state, LoadState::Loading);
+        // An empty picker with no hint reads as "no instances here".
+        let instance_placeholder = if self.instances_loading {
+            "Loading instances..."
+        } else {
+            "Game instance"
+        };
 
         v_flex()
             .size_full()
@@ -499,7 +575,7 @@ impl Render for HomeView {
                 div()
                     .h_8()
                     .w_full()
-                    .child(Select::new(&self.instance_state).placeholder("Game instance")),
+                    .child(Select::new(&self.instance_state).placeholder(instance_placeholder)),
             )
             .child(
                 div()
@@ -543,7 +619,53 @@ impl Render for HomeView {
 #[cfg(test)]
 mod tests {
     // `gpui::test` shadows the std attribute through the glob imports above.
-    use super::{LoadState, status_line};
+    use std::path::PathBuf;
+
+    use gpui_kit::component::searchable_list::SearchableListItem;
+
+    use cation_core::launcher::InstanceHealth;
+
+    use super::{InstanceInfo, InstanceItem, LoadState, status_line};
+
+    fn instance(name: &str, kind: &str, released: Option<&str>) -> InstanceInfo {
+        InstanceInfo {
+            path: PathBuf::from("/game/versions").join(name),
+            name: name.to_owned(),
+            // Everything the picker can offer is launched from a healthy row.
+            health: InstanceHealth::Ok,
+            has_json: true,
+            has_jar: true,
+            kind: kind.to_owned(),
+            released: released.map(|date| date.parse().unwrap()),
+        }
+    }
+
+    #[test]
+    fn an_instance_is_tagged_with_the_kind_its_document_names() {
+        let release = InstanceItem::new(&instance("1.21", "release", Some("2024-06-13T10:00:00Z")));
+        assert_eq!(release.kind_label(), "Release");
+        let candidate = InstanceItem::new(&instance(
+            "1.21.11-rc3",
+            "snapshot",
+            Some("2025-12-02T00:00:00Z"),
+        ));
+        assert_eq!(candidate.kind_label(), "Pre-release");
+        // Nothing in the document says what kind this is, so the picker does not
+        // guess on the user's behalf.
+        let custom = InstanceItem::new(&instance("custom", "", None));
+        assert_eq!(custom.kind, None);
+        assert_eq!(custom.kind_label(), "");
+    }
+
+    #[test]
+    fn an_instance_is_found_by_its_name_or_its_tag() {
+        let release = InstanceItem::new(&instance("1.21", "release", Some("2024-06-13T10:00:00Z")));
+        assert!(release.matches("1.2"));
+        assert!(release.matches("rele"), "what a row shows is searchable");
+        let custom = InstanceItem::new(&instance("custom", "", None));
+        assert!(custom.matches("cust"));
+        assert!(!custom.matches("rele"), "an untagged row has no kind");
+    }
 
     #[test]
     fn detection_outranks_a_launch_while_both_run() {

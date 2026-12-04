@@ -7,5 +7,6 @@ mod java;
 mod java_download;
 mod shared;
 mod shell;
+mod version;
 
 pub use shell::open_home_window;

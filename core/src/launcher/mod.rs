@@ -14,8 +14,8 @@ pub use game::{
 };
 pub use install::{InstallError, InstallOutcome, InstallProgress, InstallStage, install_remote};
 pub use instance::{
-    InstanceHealth, InstanceInfo, discover_instances, ensure_work_dirs, instance_size,
-    is_installed, list_instances, minecraft_path,
+    InstanceHealth, InstanceInfo, discover_instances, ensure_work_dirs, list_instances,
+    minecraft_path,
 };
 pub use instance_ops::{
     DeleteError, DeleteTarget, RenameError, RenameOutcome, delete_instance, rename_instance,

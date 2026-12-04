@@ -17,7 +17,8 @@ use cation_core::launcher::{
     validate_name,
 };
 
-use super::shared::{LoadState, RunRegistry, SelectItem, working};
+use super::shared::{LoadState, RunRegistry, SelectItem, tag, working};
+use super::version::kind_of;
 
 pub struct InstancesView {
     game_dir: PathBuf,
@@ -45,6 +46,27 @@ impl Operation {
     }
 }
 
+/// The line under the list: work in flight, or what is wrong with a row.
+#[derive(Debug, Clone)]
+enum Status {
+    /// Work is running.
+    Busy(String),
+    /// Why the selected instance cannot be launched.
+    Warn(String),
+}
+
+impl Status {
+    fn into_element(self, cx: &App) -> AnyElement {
+        match self {
+            Self::Busy(text) => working(text, cx).into_any_element(),
+            Self::Warn(text) => Label::new(text)
+                .text_xs()
+                .text_color(cx.theme().warning)
+                .into_any_element(),
+        }
+    }
+}
+
 struct InstanceList {
     all: Vec<InstanceInfo>,
     visible: Vec<InstanceInfo>,
@@ -52,6 +74,45 @@ struct InstanceList {
     query: String,
     /// Whether the list is being read, as opposed to a row operation.
     loading: bool,
+}
+
+/// Whether a row answers to a search: its name, or the kind it is tagged with.
+///
+/// The query is compared as given: both are lowered here, so callers owe it
+/// nothing.
+fn matches(row: &InstanceInfo, query: &str) -> bool {
+    let query = query.to_lowercase();
+    row.name.to_lowercase().contains(&query)
+        || kind_of(&row.name, &row.kind, row.released.as_ref())
+            .is_some_and(|kind| kind.label().to_lowercase().contains(&query))
+}
+
+/// Why an instance cannot be launched, in the words of the status line.
+fn problem(row: &InstanceInfo) -> Option<String> {
+    match row.health {
+        InstanceHealth::Ok => None,
+        InstanceHealth::MissingFiles => Some(missing_files(row)),
+        InstanceHealth::Unreadable => Some(format!(
+            "Cannot read {}.json as a version document",
+            row.name
+        )),
+    }
+}
+
+/// The files an incomplete instance is missing, by name.
+fn missing_files(row: &InstanceInfo) -> String {
+    let json = format!("{}.json", row.name);
+    let jar = format!("{}.jar", row.name);
+    match (row.has_json, row.has_jar) {
+        (false, false) => format!("Missing {json} and {jar}"),
+        (false, true) => format!("Missing {json}"),
+        (true, false) => format!("Missing {jar}"),
+        (true, true) => {
+            // An incomplete instance always misses one of the two files.
+            debug_assert!(false, "a complete instance is not MissingFiles");
+            "Missing files".to_owned()
+        }
+    }
 }
 
 impl InstanceList {
@@ -73,11 +134,11 @@ impl InstanceList {
 
     fn apply(&mut self) {
         let previous = self.selected_row().map(|row| row.name.clone());
-        let query = self.query.to_lowercase();
+        let query = self.query.clone();
         self.visible = self
             .all
             .iter()
-            .filter(|row| query.is_empty() || row.name.to_lowercase().contains(&query))
+            .filter(|row| query.is_empty() || matches(row, &query))
             .cloned()
             .collect();
         self.selected = previous
@@ -131,22 +192,63 @@ impl ListDelegate for InstanceList {
     ) -> Option<ListItem> {
         let row = self.visible.get(ix.row)?.clone();
         let selected = self.selected == Some(ix.row);
-        let (badge, color) = match row.health {
-            InstanceHealth::Ok => ("Ok", cx.theme().success),
-            InstanceHealth::MissingFiles => ("Missing files", cx.theme().warning),
-            InstanceHealth::Unreadable => ("Unreadable", cx.theme().danger),
-        };
+        let problem = problem(&row);
+        // The date is what the list is ordered by, so a row shows it.
+        let released = row
+            .released
+            .map(|released| released.strftime("%Y-%m-%d").to_string());
+        let warning = cx.theme().warning;
         Some(
             ListItem::new(row.name.clone())
                 .selected(selected)
-                .accessibility_label(row.name.clone())
+                // An icon is not text, so the row says what is wrong in words
+                // for assistive technology.
+                .accessibility_label(match &problem {
+                    Some(problem) => format!("{}, {problem}", row.name),
+                    None => row.name.clone(),
+                })
                 .child(
                     h_flex()
                         .w_full()
                         .justify_between()
                         .gap_2()
-                        .child(Label::new(row.name.clone()).font_medium())
-                        .child(Label::new(badge).text_xs().text_color(color)),
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Label::new(row.name.clone())
+                                        .font_medium()
+                                        .truncate()
+                                        .min_w_0(),
+                                )
+                                .when(problem.is_some(), |this| {
+                                    this.child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .xsmall()
+                                            .flex_shrink_0()
+                                            .text_color(warning),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_2()
+                                .when_some(
+                                    kind_of(&row.name, &row.kind, row.released.as_ref()),
+                                    |this, kind| this.child(tag(kind.label(), kind.color(), cx)),
+                                )
+                                .when_some(released, |this, released| {
+                                    this.child(
+                                        Label::new(released)
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
+                                }),
+                        ),
                 ),
         )
     }
@@ -430,13 +532,19 @@ impl InstancesView {
 
 impl Render for InstancesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // A row operation outranks a list read.
+        // A row operation outranks a list read, and both outrank a remark about
+        // the selection: the first two are work, the last is a fact.
         let status = match &self.operation {
-            Some(operation) => Some((operation.label(), true)),
+            Some(operation) => Some(Status::Busy(operation.label())),
             None => match &self.load {
-                LoadState::Loading => Some(("Loading instances...".to_owned(), true)),
-                LoadState::Failed(err) => Some((err.clone(), false)),
-                _ => None,
+                LoadState::Loading => Some(Status::Busy("Loading instances...".to_owned())),
+                // Reading has no failure of its own: a versions directory it
+                // cannot open is an empty list, so only the selection has
+                // anything left to report.
+                _ => self
+                    .selected(cx)
+                    .and_then(|row| problem(&row))
+                    .map(Status::Warn),
             },
         };
         let renaming = matches!(self.operation, Some(Operation::Rename { .. }));
@@ -456,16 +564,12 @@ impl Render for InstancesView {
                     .rounded(cx.theme().radius)
                     .child(List::new(&self.list).search_placeholder("Search instances")),
             )
-            .when_some(status, |this, (text, busy)| {
-                this.child(if busy {
-                    working(text, cx).into_any_element()
-                } else {
-                    Label::new(text)
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .into_any_element()
-                })
-            })
+            // Kept even when empty: selecting a broken row must not resize the
+            // list out from under the pointer.
+            .child(div().h_5().child(match status {
+                Some(status) => status.into_element(cx),
+                None => div().into_any_element(),
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -511,7 +615,66 @@ impl Render for InstancesView {
 #[cfg(test)]
 mod tests {
     // `gpui::test` shadows the std attribute through the glob imports above.
-    use super::Operation;
+    use std::path::PathBuf;
+
+    use cation_core::launcher::{InstanceHealth, InstanceInfo};
+
+    use super::{Operation, matches, problem};
+
+    fn instance(name: &str, kind: &str, released: Option<&str>) -> InstanceInfo {
+        InstanceInfo {
+            path: PathBuf::from("/game/versions").join(name),
+            name: name.to_owned(),
+            health: InstanceHealth::Ok,
+            has_json: true,
+            has_jar: true,
+            released: released.map(|date| date.parse().unwrap()),
+            kind: kind.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_healthy_instance_has_nothing_to_report() {
+        assert_eq!(problem(&instance("1.21", "release", None)), None);
+    }
+
+    #[test]
+    fn a_broken_instance_names_what_is_missing_or_unreadable() {
+        let mut no_jar = instance("1.21", "release", None);
+        no_jar.health = InstanceHealth::MissingFiles;
+        no_jar.has_jar = false;
+        assert_eq!(problem(&no_jar), Some("Missing 1.21.jar".to_owned()));
+
+        let mut neither = instance("1.21", "release", None);
+        neither.health = InstanceHealth::MissingFiles;
+        neither.has_json = false;
+        neither.has_jar = false;
+        assert_eq!(
+            problem(&neither),
+            Some("Missing 1.21.json and 1.21.jar".to_owned())
+        );
+
+        let mut unreadable = instance("1.21", "release", None);
+        unreadable.health = InstanceHealth::Unreadable;
+        assert_eq!(
+            problem(&unreadable),
+            Some("Cannot read 1.21.json as a version document".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_row_is_found_by_its_name_or_its_tag() {
+        let release = instance("1.21", "release", Some("2024-06-13T10:00:00Z"));
+        assert!(matches(&release, "1.2"));
+        assert!(matches(&release, "rele"), "what a row shows is searchable");
+        assert!(
+            matches(&release, "Rele"),
+            "the query case is the query's own"
+        );
+        let custom = instance("custom", "", None);
+        assert!(matches(&custom, "cust"));
+        assert!(!matches(&custom, "rele"), "an untagged row has no kind");
+    }
 
     #[test]
     fn an_operation_says_what_it_is_doing() {
