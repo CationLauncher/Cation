@@ -1,72 +1,20 @@
 //! Range downloads: one file spread over several connections.
 //!
 //! A separate test binary keeps this from sharing the process-global API base
-//! URL latched by `api.rs` and `install.rs`; the tests within it share that
+//! URL latched by `api.rs` and `vanilla_game.rs`; the tests within it share that
 //! global, so `serial()` guards each of them.
 
-#![allow(unsafe_code)]
+mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cation_core::net::client;
-use cation_core::net::download::{self, OnBytes};
+use cation_core::net::download;
+use common::{TempDir, body, noop, recorder, serial, set_api_base, sha1_hex};
 use tokio::sync::Semaphore;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
-
-/// Serializes tests: the HTTP client pool latches the first base URL it sees,
-/// so two servers alive at once would answer for each other.
-async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    LOCK.lock().await
-}
-
-fn sha1_hex(input: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    use std::fmt::Write as _;
-    let mut hasher = Sha1::new();
-    hasher.update(input);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
-/// Deterministic body big enough to split.
-fn body(len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|index| {
-            u8::try_from(index % 251)
-                .unwrap_or(0)
-                .wrapping_mul(31)
-                .wrapping_add(7)
-        })
-        .collect()
-}
-
-fn noop() -> OnBytes {
-    Arc::new(|_| {})
-}
-
-/// Records the highest count reported and how often it went backwards.
-fn recorder() -> (OnBytes, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let highest = Arc::new(AtomicUsize::new(0));
-    let regressions = Arc::new(AtomicUsize::new(0));
-    let on_bytes: OnBytes = {
-        let (highest, regressions) = (Arc::clone(&highest), Arc::clone(&regressions));
-        Arc::new(move |bytes| {
-            let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-            if bytes < highest.fetch_max(bytes, Ordering::Relaxed) {
-                regressions.fetch_add(1, Ordering::Relaxed);
-            }
-        })
-    };
-    (on_bytes, highest, regressions)
-}
 
 /// Serves the body honouring `Range`, counting the requests it answers.
 struct Ranged {
@@ -118,6 +66,7 @@ impl Respond for Ranged {
 }
 
 /// Parses `bytes=start-end`; `end` is inclusive.
+/// Parses `bytes=start-end`; `end` is inclusive.
 fn parse_range(value: &str) -> Option<(usize, usize)> {
     let spec = value.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
@@ -156,33 +105,8 @@ async fn serve_failing(
         .respond_with(move |request: &Request| answering.respond(request))
         .mount(&server)
         .await;
-    // SAFETY: set before any request is made in this test binary.
-    unsafe {
-        std::env::set_var(client::ENV_API_BASE_URL, server.uri());
-    }
-    client::init("").unwrap();
+    set_api_base(&server.uri(), "");
     (server, responder)
-}
-
-/// A scratch directory removed with itself.
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str, name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-
-    fn file(&self) -> std::path::PathBuf {
-        self.0.join("file.bin")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 #[tokio::test]

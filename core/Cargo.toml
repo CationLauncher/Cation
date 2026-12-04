@@ -36,15 +36,9 @@ winreg.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
-tar.workspace = true
-flate2.workspace = true
-sha2.workspace = true
+# Test-only crates; everything else a test needs is already a normal dependency.
 futures-lite.workspace = true
 wiremock.workspace = true
-lzma-rs.workspace = true
-tokio.workspace = true
-serde_json.workspace = true
-sha1.workspace = true
 
 [lints]
 workspace = true

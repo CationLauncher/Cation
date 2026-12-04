@@ -4,61 +4,17 @@
 //! frames each piece as `Transfer-Encoding: chunked`. One test, because the
 //! HTTP client pool latches the first base URL it sees.
 
-#![allow(unsafe_code)]
+mod common;
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cation_core::net::client;
-use cation_core::net::download::{self, OnBytes};
+use cation_core::net::download;
+use common::{TempDir, body, noop, recorder, set_api_base, sha1_hex};
 use tokio::sync::Semaphore;
 
-fn sha1_hex(input: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    use std::fmt::Write as _;
-    let mut hasher = Sha1::new();
-    hasher.update(input);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn body(len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|index| {
-            u8::try_from(index % 251)
-                .unwrap_or(0)
-                .wrapping_mul(31)
-                .wrapping_add(7)
-        })
-        .collect()
-}
-
-fn noop() -> OnBytes {
-    Arc::new(|_| {})
-}
-
-/// Records the highest byte count reported.
-fn recorder() -> (OnBytes, Arc<AtomicUsize>) {
-    let highest = Arc::new(AtomicUsize::new(0));
-    let on_bytes: OnBytes = {
-        let highest = Arc::clone(&highest);
-        Arc::new(move |bytes| {
-            highest.fetch_max(
-                usize::try_from(bytes).unwrap_or(usize::MAX),
-                Ordering::Relaxed,
-            );
-        })
-    };
-    (on_bytes, highest)
-}
-
-/// Parses `bytes=start-end`; `end` is inclusive.
 /// Parses `bytes=start-end` or the open-ended `bytes=start-`, which runs to the
 /// end of the body.
 fn parse_range(value: &str) -> Option<(usize, Option<usize>)> {
@@ -167,10 +123,6 @@ impl Origin {
             "HTTP/1.1 200 OK\r\n".to_owned()
         };
         let head = format!("{status}Transfer-Encoding: chunked\r\n\r\n");
-        eprintln!(
-            "RESP status={status:?} start={start} end={end} len={}",
-            data.len()
-        );
         let _ = stream.write_all(head.as_bytes());
         // Two chunks, so a decoder that mis-frames the body would corrupt it.
         let middle = piece.len() / 2;
@@ -186,38 +138,13 @@ impl Origin {
     }
 }
 
-/// A scratch directory removed when it goes out of scope.
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(prefix: &str, name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-
-    fn file(&self) -> std::path::PathBuf {
-        self.0.join("file.bin")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 #[tokio::test]
 async fn chunked_bodies_fill_ranges_and_fall_back() {
     let honoured = body(4 * 1024 * 1024);
     let whole = body(1024 * 1024);
     let served = serve(honoured.clone(), whole.clone());
     let url = served.url.clone();
-    // SAFETY: set before any request is made in this test binary.
-    unsafe {
-        std::env::set_var(client::ENV_API_BASE_URL, url.clone());
-    }
-    client::init("").unwrap();
+    set_api_base(&url, "");
     let budget = Arc::new(Semaphore::new(8));
 
     // A chunked 206 still fills each piece at its own offset.
@@ -269,7 +196,7 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     // must not inflate it.
     let dir = TempDir::new("cation-chunked", "flaky");
     let flaky = dir.file();
-    let (on_bytes, highest) = recorder();
+    let (on_bytes, highest, _) = recorder();
     download::download(
         &format!("{url}/flaky"),
         &flaky,

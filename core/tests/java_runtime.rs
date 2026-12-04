@@ -4,12 +4,12 @@
 //! URL latched by `api.rs`; one shared server serves every case, because that
 //! URL can only be set once per process.
 
-#![allow(unsafe_code)]
+mod common;
 
 use cation_core::java::provider::Installed;
 use cation_core::java::provider::{self, Offer};
 use cation_core::launcher::HostInfo;
-use cation_core::net::client;
+use common::{TempDir, set_api_base, sha1_hex};
 use tokio::sync::OnceCell;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -48,28 +48,11 @@ async fn server() -> &'static MockServer {
     SERVER
         .get_or_init(|| async {
             let server = MockServer::start().await;
-            // SAFETY: runs once before any request is in flight.
-            unsafe {
-                std::env::set_var(client::ENV_API_BASE_URL, server.uri());
-            }
-            client::init("").unwrap();
+            set_api_base(&server.uri(), "");
             mount(&server).await;
             server
         })
         .await
-}
-
-fn sha1_hex(input: &[u8]) -> String {
-    use sha1::{Digest, Sha1};
-    use std::fmt::Write as _;
-    let mut hasher = Sha1::new();
-    hasher.update(input);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 /// LZMA-compresses `input` the way Mojang stores its objects.
@@ -81,7 +64,6 @@ fn lzma(input: &[u8]) -> Vec<u8> {
 
 /// Manifest paths sit under the platform's layout: macOS nests everything in
 /// `jre.bundle/Contents/Home`.
-/// Layout the manifest uses for the host under test.
 ///
 /// The fixture host is Windows, so it never nests the runtime; a macOS-shaped
 /// manifest would be tested by passing a macOS host instead.
@@ -174,17 +156,17 @@ async fn mount(server: &MockServer) {
 #[tokio::test]
 async fn installs_and_decodes_compressed_bodies() {
     server().await;
-    let root = std::env::temp_dir().join(format!("cation-java-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = TempDir::new("cation-java", "install");
 
     let host = HostInfo::new("windows", "10.0", "amd64");
-    let outcome = install_component(&root, "test-runtime", &host, None)
+    let outcome = install_component(root.path(), "test-runtime", &host, None)
         .await
         .unwrap();
     assert_eq!(outcome.files, 3, "two compressed files and one plain");
 
     // The install root repeats the component name.
     let install_root = root
+        .path()
         .join("runtime")
         .join("test-runtime")
         .join("windows-x64")
@@ -235,61 +217,55 @@ async fn installs_and_decodes_compressed_bodies() {
     assert!(text.contains("readme.txt /#// "), "cache records the file");
 
     // A second install fetches nothing.
-    let again = install_component(&root, "test-runtime", &host, None)
+    let again = install_component(root.path(), "test-runtime", &host, None)
         .await
         .unwrap();
     assert_eq!(again.bytes, 0, "nothing is downloaded the second time");
     assert_eq!(again.files, 0);
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn an_unknown_component_fails_without_touching_disk() {
     let _ = server().await;
-    let root = std::env::temp_dir().join(format!("cation-java-miss-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = TempDir::new("cation-java", "miss");
 
     let host = HostInfo::new("windows", "10.0", "amd64");
-    let err = install_component(&root, "absent-runtime", &host, None)
+    let err = install_component(root.path(), "absent-runtime", &host, None)
         .await
         .unwrap_err();
     assert!(err.contains("absent-runtime"), "got: {err}");
-    assert!(!root.exists(), "nothing was created");
+    assert!(!root.path().exists(), "nothing was created");
 }
 
 #[tokio::test]
 async fn an_arm64_host_falls_back_to_the_x64_build() {
     let _ = server().await;
-    let root = std::env::temp_dir().join(format!("cation-java-arm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = TempDir::new("cation-java", "arm");
 
     // windows-arm64 is absent from the index, so the x64 entry has to be used.
     let host = HostInfo::new("windows", "10.0", "aarch64");
-    let outcome = install_component(&root, "test-runtime", &host, None)
+    let outcome = install_component(root.path(), "test-runtime", &host, None)
         .await
         .unwrap();
     assert_eq!(outcome.files, 3);
     let install_root = root
+        .path()
         .join("runtime")
         .join("test-runtime")
         .join("windows-x64")
         .join("test-runtime");
     assert!(install_root.is_dir(), "the x64 build was installed");
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn a_component_with_no_candidates_fails() {
     let _ = server().await;
-    let root = std::env::temp_dir().join(format!("cation-java-empty-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = TempDir::new("cation-java", "empty");
 
     let host = HostInfo::new("windows", "10.0", "amd64");
-    let err = install_component(&root, "empty-runtime", &host, None)
+    let err = install_component(root.path(), "empty-runtime", &host, None)
         .await
         .unwrap_err();
     assert!(err.contains("empty-runtime"), "got: {err}");
-    assert!(!root.exists(), "nothing was created");
+    assert!(!root.path().exists(), "nothing was created");
 }

@@ -912,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn the_selection_survives_a_filter_change() {
+    fn a_filtered_selection_falls_back_to_the_first_row() {
         let mut list = VersionList::new();
         list.set_rows(sample());
         list.selected = Some(2);

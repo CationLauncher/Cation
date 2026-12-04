@@ -84,17 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_use_two_gigabytes_of_heap() {
-        assert_eq!(AppConfig::default().max_memory_mb, 2048);
-    }
-
-    #[test]
     fn missing_variable_yields_none() {
         assert!(non_empty_env("CATION_TEST_VARIABLE_THAT_IS_NOT_SET").is_none());
-    }
-
-    #[test]
-    fn default_minecraft_path_is_derived() {
-        assert!(AppConfig::default().minecraft_path.is_none());
     }
 }

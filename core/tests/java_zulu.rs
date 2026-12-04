@@ -4,13 +4,13 @@
 //! tests latch. The archive is built in memory and served over HTTP, so a real
 //! `.tar.gz` goes through the shipping download and unpack path.
 
-#![allow(unsafe_code)]
+mod common;
 
 use std::io::Write as _;
 
 use cation_core::java::provider::{self, Offer};
 use cation_core::launcher::HostInfo;
-use cation_core::net::client;
+use common::{TempDir, set_api_base, sha256_hex};
 use tokio::sync::OnceCell;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -27,27 +27,10 @@ async fn server() -> &'static MockServer {
     SERVER
         .get_or_init(|| async {
             let server = MockServer::start().await;
-            // SAFETY: runs once before any request is in flight.
-            unsafe {
-                std::env::set_var(client::ENV_API_BASE_URL, server.uri());
-            }
-            client::init("").unwrap();
+            set_api_base(&server.uri(), "");
             server
         })
         .await
-}
-
-fn sha256_hex(input: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-    use std::fmt::Write as _;
-    let mut hasher = Sha256::new();
-    hasher.update(input);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in &digest {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 /// Home directory inside the archive for this platform.
@@ -228,7 +211,6 @@ async fn mount(server: &MockServer) {
         .await;
 }
 
-/// A host that asks Foojay for macOS on arm64.
 /// The host the test installs for.
 ///
 /// `install` targets the machine it runs on, so the listing has to describe
@@ -279,11 +261,8 @@ fn platform_key() -> String {
     cation_core::java::managed::platform_for(&HostInfo::detect())
 }
 
-fn scratch(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("cation-zulu-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn scratch(name: &str) -> TempDir {
+    TempDir::new("cation-zulu", name)
 }
 
 #[tokio::test]
@@ -293,7 +272,7 @@ async fn lists_only_builds_minecraft_can_use() {
 
     let dir = scratch("list");
     let zulu = provider::find("zulu").unwrap();
-    let listed = zulu.available(&dir, &host()).await;
+    let listed = zulu.available(dir.path(), &host()).await;
 
     assert!(!listed.failed);
     let ids: Vec<&str> = listed
@@ -307,8 +286,6 @@ async fn lists_only_builds_minecraft_can_use() {
         "JavaFX, unused majors and builds with no archive are dropped"
     );
     assert!(!listed.offers[0].installed);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -318,11 +295,11 @@ async fn installs_an_archive_into_the_managed_layout() {
 
     let dir = scratch("install");
     let zulu = provider::find("zulu").unwrap();
-    let listed = zulu.available(&dir, &host()).await;
+    let listed = zulu.available(dir.path(), &host()).await;
     let offer: &Offer = &listed.offers[0];
 
     let installed = zulu
-        .install(&dir, offer, &HostInfo::detect(), None)
+        .install(dir.path(), offer, &HostInfo::detect(), None)
         .await
         .unwrap();
     // The fixture holds two files: the launcher and the release marker.
@@ -331,6 +308,7 @@ async fn installs_an_archive_into_the_managed_layout() {
 
     let platform = platform_key();
     let install_root = dir
+        .path()
         .join("runtime")
         .join("zulu-21")
         .join(&platform)
@@ -341,23 +319,21 @@ async fn installs_an_archive_into_the_managed_layout() {
         "the wrapper directory is dropped and the tree is kept"
     );
 
-    let managed = cation_core::java::managed::list(&cation_core::java::runtime_root(&dir));
+    let managed = cation_core::java::managed::list(&cation_core::java::runtime_root(dir.path()));
     assert_eq!(managed.len(), 1);
     assert_eq!(managed[0].component, "zulu-21");
     assert_eq!(managed[0].platform, platform);
 
     // The listing reports the install once it is on disk.
-    let after = zulu.available(&dir, &host()).await;
+    let after = zulu.available(dir.path(), &host()).await;
     assert!(after.offers[0].installed);
 
     // A second install replaces the tree rather than nesting inside it.
-    zulu.install(&dir, offer, &HostInfo::detect(), None)
+    zulu.install(dir.path(), offer, &HostInfo::detect(), None)
         .await
         .unwrap();
     let nested = install_root.join("zulu-21");
     assert!(!nested.exists(), "the old tree is replaced, not nested");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -394,14 +370,15 @@ async fn a_digest_mismatch_leaves_nothing_behind() {
     // The shared server cannot serve two listings for one host, so this test
     // asks for a different one than the install test.
     let bad_host = other_host();
-    let listed = zulu.available(&dir, &bad_host).await;
+    let listed = zulu.available(dir.path(), &bad_host).await;
     let err = zulu
-        .install(&dir, &listed.offers[0], &bad_host, None)
+        .install(dir.path(), &listed.offers[0], &bad_host, None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("SHA-256"), "got: {err}");
 
     let install_root = dir
+        .path()
         .join("runtime")
         .join("zulu-21")
         .join(cation_core::java::managed::platform_for(&bad_host))
@@ -411,8 +388,6 @@ async fn a_digest_mismatch_leaves_nothing_behind() {
         !install_root.with_extension("tmp").exists(),
         "the staging directory is gone too"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -422,7 +397,7 @@ async fn an_unsupported_host_offers_nothing() {
     let zulu = provider::find("zulu").unwrap();
     // FreeBSD has no Zulu build, and asking for one must not error out.
     let listed = zulu
-        .available(&dir, &HostInfo::new("freebsd", "14.0", "amd64"))
+        .available(dir.path(), &HostInfo::new("freebsd", "14.0", "amd64"))
         .await;
     assert_eq!(listed.offers.len(), 0);
     assert!(!listed.failed, "an empty platform is not a failure");
@@ -430,12 +405,10 @@ async fn an_unsupported_host_offers_nothing() {
     // Linux ARM has no platform key, so a build installed there would never
     // be found again.
     let arm = zulu
-        .available(&dir, &HostInfo::new("linux", "6.8.0", "aarch64"))
+        .available(dir.path(), &HostInfo::new("linux", "6.8.0", "aarch64"))
         .await;
     assert_eq!(arm.offers.len(), 0);
     assert!(!arm.failed);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -470,9 +443,9 @@ async fn an_unsafe_archive_name_writes_nothing() {
         .await;
 
     let zulu = provider::find("zulu").unwrap();
-    let listed = zulu.available(&dir, &unsafe_host()).await;
+    let listed = zulu.available(dir.path(), &unsafe_host()).await;
     let err = zulu
-        .install(&dir, &listed.offers[0], &unsafe_host(), None)
+        .install(dir.path(), &listed.offers[0], &unsafe_host(), None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsafe"), "got: {err}");
@@ -480,17 +453,16 @@ async fn an_unsafe_archive_name_writes_nothing() {
     // Only the empty staging path is left behind; nothing is installed and the
     // archive never lands outside it.
     let install_root = dir
+        .path()
         .join("runtime")
         .join("zulu-21")
         .join(platform_of_other())
         .join("zulu-21");
     assert!(!install_root.exists(), "nothing installed");
     assert!(
-        !dir.parent().unwrap().join("escape.tar.gz").exists(),
+        !dir.path().parent().unwrap().join("escape.tar.gz").exists(),
         "the archive did not escape the staging directory"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

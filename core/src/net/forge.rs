@@ -200,8 +200,7 @@ mod tests {
     }
 
     #[test]
-    fn version_parsing_matches_dotnet() {
-        assert_eq!(Version::parse("47.2.0"), Version::parse("47.2.0"));
+    fn parsed_versions_ignore_suffixes_and_order_numerically() {
         assert!(Version::parse("47.2.0") > Version::parse("43.2.0"));
         assert_eq!(Version::parse("47.2.0-pre1"), Version::parse("47.2.0"));
         assert_eq!(Version::parse("1.8.0_211"), Version::parse("1.8.0"));

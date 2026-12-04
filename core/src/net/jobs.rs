@@ -125,32 +125,92 @@ impl Progress {
 mod tests {
     use super::*;
     use std::path::Path;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn job(path: &Path, size: u64) -> Job {
+    const BODY: &[u8] = b"abcd";
+
+    /// A scratch directory removed at the end of the test.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("cation-jobs-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn job(server: &MockServer, path: &Path) -> Job {
         Job {
-            url: "https://example".to_owned(),
+            url: format!("{}/file", server.uri()),
             path: path.to_path_buf(),
-            object: Object::raw("body", size),
+            object: Object::raw(download::sha1_hex(BODY), BODY.len() as u64),
         }
     }
 
     #[tokio::test]
-    async fn every_job_is_fetched() {
-        let root = std::env::temp_dir().join(format!("cation-jobs-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
+    async fn every_job_is_fetched_and_counted() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(BODY.to_vec()))
+            .mount(&server)
+            .await;
+        let root = scratch("count");
+        // Already the right size, so only `run` fetching it can explain the
+        // request count: skipping is the caller's job, not the stage's.
         let present = root.join("present");
-        std::fs::write(&present, b"abcd").unwrap();
+        std::fs::write(&present, BODY).unwrap();
+        let absent = root.join("absent");
 
-        let outcome = run(vec![job(&present, 4)], 1, None).await.unwrap_err();
-        assert!(
-            outcome.to_string().contains("https://example"),
-            "the fetch was attempted: {outcome}"
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let on_progress: OnProgress = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |done, total| {
+                seen.lock().unwrap().push((done, total));
+            })
+        };
+        let outcome = run(
+            vec![job(&server, &present), job(&server, &absent)],
+            2,
+            Some(on_progress),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, Outcome { files: 2, bytes: 8 });
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            2,
+            "every job is fetched"
+        );
+        assert_eq!(
+            seen.lock().unwrap().last().copied(),
+            Some((8, 8)),
+            "progress ends at the stage total"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn a_job_reports_the_body_size() {
-        assert_eq!(job(Path::new("/a"), 42).size(), 42);
+    #[tokio::test]
+    async fn a_permanent_failure_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let root = scratch("fail");
+
+        let err = run(vec![job(&server, &root.join("missing"))], 1, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, ApiError::Status(status, _) if status.as_u16() == 404),
+            "a missing object surfaces as its status, got: {err}"
+        );
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            1,
+            "a 404 does not spend the retry budget"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

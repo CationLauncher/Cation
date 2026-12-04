@@ -4,9 +4,9 @@
 //! URL encoding, SHA1 verification, deserialization, the login chain, and
 //! execution from a non-Tokio executor.
 
-#![allow(unsafe_code)]
+mod common;
 
-use cation_core::net::client;
+use common::{json, set_api_base, sha1_hex};
 use tokio::sync::OnceCell;
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -19,12 +19,7 @@ async fn server() -> &'static MockServer {
     SERVER
         .get_or_init(|| async {
             let server = MockServer::start().await;
-            // SAFETY: runs once before any request is in flight.
-            // std::env::set_var is unsafe since edition 2024.
-            unsafe {
-                std::env::set_var(client::ENV_API_BASE_URL, server.uri());
-            }
-            client::init("test-api-key").unwrap();
+            set_api_base(&server.uri(), "test-api-key");
             mount_all(&server).await;
             server
         })
@@ -33,23 +28,6 @@ async fn server() -> &'static MockServer {
 
 fn version_body() -> &'static str {
     r#"{"id":"1.21","mainClass":"Main","assets":"1.21","type":"release"}"#
-}
-
-fn sha1_hex(input: &str) -> String {
-    use sha1::{Digest, Sha1};
-    use std::fmt::Write as _;
-    let mut hasher = Sha1::new();
-    hasher.update(input.as_bytes());
-    let bytes = hasher.finalize();
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in &bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn json(body: serde_json::Value) -> ResponseTemplate {
-    ResponseTemplate::new(200).set_body_json(body)
 }
 
 async fn mount_all(server: &MockServer) {
@@ -71,7 +49,7 @@ async fn mount_mojang(server: &MockServer) {
                 { "id": "1.21", "type": "release",
                   "url": format!("{}/v1.21.json", server.uri()),
                   "time": "2024-06-13T10:00:00+00:00", "releaseTime": "2024-06-13T10:00:00+00:00",
-                  "sha1": sha1_hex(version_body()), "complianceLevel": 1 }
+                  "sha1": sha1_hex(version_body().as_bytes()), "complianceLevel": 1 }
             ]
         })))
         .mount(server)
@@ -88,6 +66,8 @@ async fn mount_curseforge(server: &MockServer) {
         .and(path("/v1/mods/search"))
         .and(query_param("searchFilter", "Create: Ratatouille"))
         .and(query_param("gameId", "432"))
+        .and(query_param("index", "0"))
+        .and(query_param("pageSize", "50"))
         .and(header("x-api-key", "test-api-key"))
         .respond_with(json(serde_json::json!({
             "data": [{ "id": 1, "name": "Create", "slug": "create", "summary": "..." }],
@@ -275,10 +255,20 @@ async fn authenticate_failure_sends_failed_state() {
 #[tokio::test]
 async fn full_login_chain_returns_profile_and_refresh_token() {
     server().await;
-    let outcome = authenticate("full-client", None).await;
+    let (sender, receiver) = tokio::sync::watch::channel(cation_core::net::auth::LoginState::Idle);
+    let outcome = cation_core::net::auth::authenticate("full-client", None, sender)
+        .await
+        .unwrap();
     assert_eq!(outcome.profile.name, "Steve");
     assert_eq!(outcome.profile.id, "uuid");
     assert_eq!(outcome.refresh_token.as_deref(), Some("new-refresh"));
+
+    // The login screen is driven by the last state the chain published.
+    let last = receiver.borrow().clone();
+    assert!(
+        matches!(last, cation_core::net::auth::LoginState::Succeeded { ref profile } if profile.name == "Steve"),
+        "the chain ends by publishing the profile, got: {last:?}"
+    );
 }
 
 #[tokio::test]
