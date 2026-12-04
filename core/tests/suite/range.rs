@@ -1,17 +1,14 @@
 //! Range downloads: one file spread over several connections.
 //!
-//! A separate test binary keeps this from sharing the process-global API base
-//! URL latched by `api.rs` and `vanilla_game.rs`; the tests within it share that
-//! global, so `serial()` guards each of them.
-
-mod common;
+//! Each test brings its own mock origin, so nothing here is shared and the
+//! tests run in parallel.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use crate::common::{TempDir, body, clients_for, noop, recorder, sha1_hex};
 use cation_core::net::download;
-use common::{TempDir, body, noop, recorder, serial, set_api_base, sha1_hex};
 use tokio::sync::Semaphore;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
@@ -66,7 +63,6 @@ impl Respond for Ranged {
 }
 
 /// Parses `bytes=start-end`; `end` is inclusive.
-/// Parses `bytes=start-end`; `end` is inclusive.
 fn parse_range(value: &str) -> Option<(usize, usize)> {
     let spec = value.strip_prefix("bytes=")?;
     let (start, end) = spec.split_once('-')?;
@@ -105,21 +101,21 @@ async fn serve_failing(
         .respond_with(move |request: &Request| answering.respond(request))
         .mount(&server)
         .await;
-    set_api_base(&server.uri(), "");
     (server, responder)
 }
 
 #[tokio::test]
 async fn a_large_file_is_fetched_in_ranges() {
-    let _guard = serial().await;
     let data = body(4 * 1024 * 1024);
     let (server, responder) = serve(data.clone()).await;
+    let clients = clients_for(&server, "");
     let dir = TempDir::new("cation-range", "split");
     let path = dir.file();
     // Absolute reports: the highest is the size and none may regress.
     let (on_bytes, highest, regressions) = recorder();
 
     download::download(
+        &clients,
         &server.uri(),
         &path,
         &download::Object::raw(sha1_hex(&data), data.len() as u64),
@@ -157,13 +153,13 @@ async fn a_large_file_is_fetched_in_ranges() {
 
 #[tokio::test]
 async fn one_slot_serves_four_files_in_turn() {
-    let _guard = serial().await;
     let data = body(1024 * 1024);
     let (server, responder) = serve(data.clone()).await;
     let budget = Arc::new(Semaphore::new(1));
     let mut tasks = Vec::new();
     for index in 0..4 {
         let url = server.uri();
+        let clients = clients_for(&server, "");
         let hash = sha1_hex(&data);
         let budget = Arc::clone(&budget);
         let dir = TempDir::new("cation-range", &format!("budget-{index}"));
@@ -173,6 +169,7 @@ async fn one_slot_serves_four_files_in_turn() {
             // `dir` stays alive until this download is done with the path.
             let _dir = dir;
             download::download(
+                &clients,
                 &url,
                 &path,
                 &download::Object::raw(&hash, size),
@@ -193,7 +190,6 @@ async fn one_slot_serves_four_files_in_turn() {
 
 #[tokio::test]
 async fn an_empty_budget_holds_the_download() {
-    let _guard = serial().await;
     let data = body(1024 * 1024);
     let (server, responder) = serve(data.clone()).await;
     let dir = TempDir::new("cation-range", "exhausted");
@@ -201,10 +197,12 @@ async fn an_empty_budget_holds_the_download() {
     let budget = Arc::new(Semaphore::new(0));
     let download_path = path.clone();
     let url = server.uri();
+    let clients = clients_for(&server, "");
     let hash = sha1_hex(&data);
     let size = data.len() as u64;
     let worker = tokio::spawn(async move {
         download::download(
+            &clients,
             &url,
             &download_path,
             &download::Object::raw(&hash, size),
@@ -228,14 +226,15 @@ async fn an_empty_budget_holds_the_download() {
 
 #[tokio::test]
 async fn a_server_that_ignores_ranges_still_serves_the_file() {
-    let _guard = serial().await;
     // Under the split threshold, so this is the streaming path only.
     let data = body(256 * 1024);
     let (server, responder) = serve_with(data.clone(), false, true).await;
+    let clients = clients_for(&server, "");
     let dir = TempDir::new("cation-range", "ignored");
     let path = dir.file();
 
     download::download(
+        &clients,
         &server.uri(),
         &path,
         &download::Object::raw(sha1_hex(&data), data.len() as u64),
@@ -259,14 +258,15 @@ async fn a_server_that_ignores_ranges_still_serves_the_file() {
 
 #[tokio::test]
 async fn a_mislabelled_piece_is_refused() {
-    let _guard = serial().await;
     let data = body(1024 * 1024);
     // Real bytes, wrong offsets: writing them would scatter the file.
     let (server, _responder) = serve_with(data.clone(), true, false).await;
+    let clients = clients_for(&server, "");
     let dir = TempDir::new("cation-range", "skew");
     let path = dir.file();
 
     let err = download::download(
+        &clients,
         &server.uri(),
         &path,
         &download::Object::raw(sha1_hex(&data), data.len() as u64),
@@ -288,16 +288,17 @@ async fn a_mislabelled_piece_is_refused() {
 
 #[tokio::test]
 async fn one_failed_piece_does_not_restart_the_file() {
-    let _guard = serial().await;
     let data = body(8 * 1024 * 1024);
     // Wide budget, and the flaky answer lands only after most of the file is
     // already on disk: a file-level retry would discard it and start over.
     let (server, responder) = serve_failing(data.clone(), false, false, 6 * 1024 * 1024).await;
+    let clients = clients_for(&server, "");
     let dir = TempDir::new("cation-range", "one-failure");
     let path = dir.file();
     let (on_bytes, highest, regressions) = recorder();
 
     download::download(
+        &clients,
         &server.uri(),
         &path,
         &download::Object::raw(sha1_hex(&data), data.len() as u64),
@@ -330,13 +331,14 @@ async fn one_failed_piece_does_not_restart_the_file() {
 
 #[tokio::test]
 async fn a_checksum_failure_leaves_nothing_behind() {
-    let _guard = serial().await;
     let data = body(1024 * 1024);
     let (server, _responder) = serve(data.clone()).await;
+    let clients = clients_for(&server, "");
     let dir = TempDir::new("cation-range", "badsum");
     let path = dir.file();
 
     let err = download::download(
+        &clients,
         &server.uri(),
         &path,
         &download::Object::raw(sha1_hex(b"something else"), data.len() as u64),

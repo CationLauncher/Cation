@@ -1,26 +1,45 @@
 //! Shared reqwest clients with common User-Agent / Accept headers.
 //!
-//! `CATION_API_BASE_URL` redirects every endpoint to a mock server in tests.
+//! A [`Clients`] owns the connection pools, the origin every endpoint is built
+//! from, and the responses worth fetching once. Tests build their own for the
+//! server they brought, so no cache is ever shared between them; several tests
+//! may still point at the same mock server, which is a choice rather than the
+//! only possibility it used to be. The application keeps one instance behind
+//! [`init`] and [`get`].
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, USER_AGENT};
+use tokio::sync::OnceCell;
 
+use crate::models::java_runtime::RuntimeIndex;
+use crate::models::minecraft::VersionManifest;
 use crate::net::Result;
 
-/// Client pool, initialized once per process.
+/// The application's pool, built once by [`init`].
 static CLIENTS: OnceLock<Clients> = OnceLock::new();
 
-/// Environment variable that points endpoints at a wiremock server.
-pub const ENV_API_BASE_URL: &str = "CATION_API_BASE_URL";
-
+/// Connection pools for one origin.
+///
+/// Cheap to clone: the pools are reference counted and the caches are shared,
+/// so a task can take its own copy into a `'static` future.
+#[derive(Clone)]
 pub struct Clients {
     pub minecraft: reqwest::Client,
     pub forge: reqwest::Client,
     pub curseforge: reqwest::Client,
     pub microsoft: reqwest::Client,
-    /// Overrides the API origin (scheme and host); official endpoints are used when unset.
-    pub base_url: Option<String>,
+    /// Replaces the API origin (scheme and host); official endpoints are used
+    /// when unset.
+    base_url: Option<String>,
+    cache: Arc<Cache>,
+}
+
+/// Responses that are worth fetching once per pool.
+#[derive(Default)]
+struct Cache {
+    manifest: OnceCell<VersionManifest>,
+    runtime_index: OnceCell<RuntimeIndex>,
 }
 
 impl Clients {
@@ -28,13 +47,54 @@ impl Clients {
     pub fn url(&self, path: &str) -> String {
         build_url(self.base_url.as_deref(), path)
     }
+
+    /// Pools for the official endpoints.
+    pub fn new(curseforge_api_key: &str) -> Result<Self> {
+        Self::build(None, curseforge_api_key)
+    }
+
+    /// Pools that answer every endpoint from `origin`, for tests and a local
+    /// mock server.
+    pub fn at(origin: impl Into<String>, curseforge_api_key: &str) -> Result<Self> {
+        Self::build(Some(origin.into()), curseforge_api_key)
+    }
+
+    fn build(base_url: Option<String>, curseforge_api_key: &str) -> Result<Self> {
+        // Building a reqwest client can create Tokio timers; do it in the runtime.
+        let _guard = super::runtime::handle().enter();
+        let mut cf_headers = default_headers();
+        if !curseforge_api_key.is_empty() {
+            let value = HeaderValue::from_str(curseforge_api_key)
+                .map_err(|err| super::ApiError::Other(err.to_string()))?;
+            cf_headers.insert("x-api-key", value);
+        }
+        let client = |headers| reqwest::Client::builder().default_headers(headers).build();
+        Ok(Self {
+            minecraft: client(default_headers())?,
+            forge: client(default_headers())?,
+            curseforge: client(cf_headers)?,
+            microsoft: client(default_headers())?,
+            base_url,
+            cache: Arc::default(),
+        })
+    }
+
+    /// Version manifest, fetched at most once for this origin.
+    pub(crate) fn manifest_cache(&self) -> &OnceCell<VersionManifest> {
+        &self.cache.manifest
+    }
+
+    /// Java runtime index, fetched at most once for this origin.
+    pub(crate) fn runtime_index_cache(&self) -> &OnceCell<RuntimeIndex> {
+        &self.cache.runtime_index
+    }
 }
 
 /// Builds the full URL for `path`.
 ///
 /// Without an override, absolute URLs are used as-is and relative paths are
-/// prefixed with the CurseForge host. With `CATION_API_BASE_URL`, the origin is
-/// replaced with the mock server while the path is preserved.
+/// prefixed with the CurseForge host. With an override, the origin is replaced
+/// with the mock server while the path is preserved.
 fn build_url(base_url: Option<&str>, path: &str) -> String {
     let Some(base) = base_url.map(|base| base.trim_end_matches('/')) else {
         return if path.starts_with("http://") || path.starts_with("https://") {
@@ -63,39 +123,20 @@ fn default_headers() -> HeaderMap {
     headers
 }
 
-fn build_clients(curseforge_api_key: &str) -> Result<Clients> {
-    // Building a reqwest client can create Tokio timers; do it inside the runtime.
-    let _guard = super::runtime::handle().enter();
-    let mut cf_headers = default_headers();
-    if !curseforge_api_key.is_empty() {
-        let value = HeaderValue::from_str(curseforge_api_key)
-            .map_err(|err| super::ApiError::Other(err.to_string()))?;
-        cf_headers.insert("x-api-key", value);
-    }
-    let client = |headers| reqwest::Client::builder().default_headers(headers).build();
-    Ok(Clients {
-        minecraft: client(default_headers())?,
-        forge: client(default_headers())?,
-        curseforge: client(cf_headers)?,
-        microsoft: client(default_headers())?,
-        base_url: std::env::var(ENV_API_BASE_URL).ok(),
-    })
-}
-
-/// Initializes the client pool from runtime config; call before any request.
-/// An empty `curseforge_api_key` still builds the client but requests are rejected.
+/// Builds the application's pool; call before any request.
+/// An empty `curseforge_api_key` still builds the pools but requests are rejected.
 pub fn init(curseforge_api_key: &str) -> Result<()> {
-    let clients = build_clients(curseforge_api_key)?;
+    let clients = Clients::new(curseforge_api_key)?;
     // OnceLock keeps the first configuration; startup stays idempotent.
     let _ = CLIENTS.set(clients);
     Ok(())
 }
 
-/// Lazy fallback with an empty key when `init` was not called.
+/// The application's pool, with an empty key when [`init`] was not called.
 pub fn get() -> &'static Clients {
     CLIENTS.get_or_init(|| {
         tracing::warn!("HTTP clients used before `client::init`; requests carry no API key");
-        build_clients("").expect("failed to build HTTP clients")
+        Clients::new("").expect("failed to build HTTP clients")
     })
 }
 

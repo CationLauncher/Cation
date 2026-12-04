@@ -1,7 +1,5 @@
 //! Mojang Java runtime index, platform mapping and install paths.
 
-use tokio::sync::OnceCell;
-
 use crate::launcher::HostInfo;
 use crate::models::java_runtime::{RuntimeIndex, RuntimeManifest};
 use crate::models::minecraft::DownloadInfo;
@@ -10,14 +8,13 @@ use crate::net::{ApiError, Result, client, download, runtime};
 /// Java runtime index.
 pub const RUNTIME_INDEX_URL: &str = "https://launchermeta.mojang.com/v1/products/java-runtime/2ec0cc96c44e5a76b9c8b7c39df7210883d12871/all.json";
 
-static CACHE: OnceCell<RuntimeIndex> = OnceCell::const_new();
-
-/// Fetches and caches the runtime index.
-pub async fn index() -> Result<&'static RuntimeIndex> {
-    CACHE
+/// Fetches the index once per pool.
+pub async fn index(clients: &client::Clients) -> Result<&RuntimeIndex> {
+    clients
+        .runtime_index_cache()
         .get_or_try_init(|| async {
-            runtime::run(async {
-                let clients = client::get();
+            let clients = clients.clone();
+            runtime::run(async move {
                 let response = clients
                     .minecraft
                     .get(clients.url(RUNTIME_INDEX_URL))
@@ -49,11 +46,15 @@ pub fn platforms(os_name: &str, os_arch: &str) -> Vec<&'static str> {
 }
 
 /// Downloads and verifies a component manifest.
-pub async fn component_manifest(entry: &DownloadInfo) -> Result<RuntimeManifest> {
+pub async fn component_manifest(
+    clients: &client::Clients,
+    entry: &DownloadInfo,
+) -> Result<RuntimeManifest> {
     let url = entry.url.clone();
     let sha1 = entry.sha1.clone();
+    let clients = clients.clone();
     runtime::run(async move {
-        let bytes = download::fetch(&url, &sha1).await?;
+        let bytes = download::fetch(&clients, &url, &sha1).await?;
         Ok(serde_json::from_slice(&bytes)?)
     })
     .await

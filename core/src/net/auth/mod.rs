@@ -63,11 +63,12 @@ pub enum LoginState {
 /// A stored refresh token is tried first; every failure ends in
 /// `LoginState::Failed` and returns `Err`.
 pub async fn authenticate(
+    clients: &crate::net::client::Clients,
     client_id: &str,
     refresh_token: Option<&str>,
     state: tokio::sync::watch::Sender<LoginState>,
 ) -> Result<LoginOutcome, crate::net::ApiError> {
-    match authenticate_inner(client_id, refresh_token, &state).await {
+    match authenticate_inner(clients, client_id, refresh_token, &state).await {
         Ok(outcome) => {
             let _ = state.send(LoginState::Succeeded {
                 profile: outcome.profile.clone(),
@@ -82,6 +83,7 @@ pub async fn authenticate(
 }
 
 async fn authenticate_inner(
+    clients: &crate::net::client::Clients,
     client_id: &str,
     refresh_token: Option<&str>,
     state: &tokio::sync::watch::Sender<LoginState>,
@@ -89,23 +91,26 @@ async fn authenticate_inner(
     // Try a silent refresh first, then fall back to the device-code flow.
     let mut silent = None;
     if let Some(token) = refresh_token {
-        silent = device_code::refresh_token(client_id, token)
+        silent = device_code::refresh_token(clients, client_id, token)
             .await
             .ok()
             .map(|result| (result, token.to_owned()));
     }
     let (microsoft, new_refresh_token) = match silent {
         Some((result, token)) => (result, Some(token)),
-        None => (full_device_code_flow(client_id, state).await?, None),
+        None => (
+            full_device_code_flow(clients, client_id, state).await?,
+            None,
+        ),
     };
     // Prefer a new refresh token from the response when present.
     let saved_token = microsoft.refresh_token.clone().or(new_refresh_token);
 
     let _ = state.send(LoginState::Polling);
-    let xbl = xbox_live::user_authenticate(&microsoft.access_token).await?;
-    let (xsts_token, uhs) = xbox_live::xsts_authorize(&xbl.token).await?;
-    let mc_token = minecraft_api::login_with_xbox(&uhs, &xsts_token).await?;
-    let profile = minecraft_api::profile(&mc_token).await?;
+    let xbl = xbox_live::user_authenticate(clients, &microsoft.access_token).await?;
+    let (xsts_token, uhs) = xbox_live::xsts_authorize(clients, &xbl.token).await?;
+    let mc_token = minecraft_api::login_with_xbox(clients, &uhs, &xsts_token).await?;
+    let profile = minecraft_api::profile(clients, &mc_token).await?;
     Ok(LoginOutcome {
         profile: crate::models::MinecraftProfile {
             id: profile.id,
@@ -117,15 +122,17 @@ async fn authenticate_inner(
 }
 
 async fn full_device_code_flow(
+    clients: &crate::net::client::Clients,
     client_id: &str,
     state: &tokio::sync::watch::Sender<LoginState>,
 ) -> Result<crate::net::auth::MicrosoftToken, crate::net::ApiError> {
-    let authorization = device_code::request_device_code(client_id).await?;
+    let authorization = device_code::request_device_code(clients, client_id).await?;
     let _ = state.send(LoginState::WaitingForUser {
         user_code: authorization.user_code.clone(),
         verification_uri: authorization.verification_uri.clone(),
     });
     device_code::poll_for_token(
+        clients,
         client_id,
         &authorization.device_code,
         authorization.interval,

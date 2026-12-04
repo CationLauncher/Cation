@@ -10,9 +10,12 @@ use crate::models::curseforge::{
 use crate::net::runtime;
 use crate::net::{Result, client};
 
-pub async fn categories(class_id: ClassId) -> Result<Option<Vec<Category>>> {
+pub async fn categories(
+    clients: &client::Clients,
+    class_id: ClassId,
+) -> Result<Option<Vec<Category>>> {
+    let clients = clients.clone();
     runtime::run(async move {
-        let clients = client::get();
         let response = clients
             .curseforge
             .get(clients.url("/v1/categories"))
@@ -32,6 +35,7 @@ pub async fn categories(class_id: ClassId) -> Result<Option<Vec<Category>>> {
 }
 
 pub async fn search_mods(
+    clients: &client::Clients,
     class_id: ClassId,
     search_filter: &str,
     sort_field: ModsSearchSortField,
@@ -39,8 +43,8 @@ pub async fn search_mods(
     page_size: u32,
 ) -> Result<Option<SearchModsResponse>> {
     let search_filter = search_filter.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
-        let clients = client::get();
         let response = clients
             .curseforge
             .get(clients.url("/v1/mods/search"))

@@ -12,15 +12,18 @@ struct DeviceCodeError {
 }
 
 /// Requests a device code; `client_id` comes from runtime config.
-pub async fn request_device_code(client_id: &str) -> Result<auth::DeviceAuthorization> {
+pub async fn request_device_code(
+    clients: &client::Clients,
+    client_id: &str,
+) -> Result<auth::DeviceAuthorization> {
     let client_id = client_id.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
         if client_id.trim().is_empty() {
             return Err(ApiError::Other(
                 "CATION_MICROSOFT_CLIENT_ID is not configured".to_owned(),
             ));
         }
-        let clients = client::get();
         let response = clients
             .microsoft
             .post(clients.url(auth::DEVICE_CODE_URL))
@@ -69,6 +72,7 @@ enum Reply {
 
 /// Polls `/token` at `interval` until success, expiry, or user decline.
 pub async fn poll_for_token(
+    clients: &client::Clients,
     client_id: &str,
     device_code: &str,
     interval: u64,
@@ -76,6 +80,7 @@ pub async fn poll_for_token(
 ) -> Result<auth::MicrosoftToken> {
     let client_id = client_id.to_owned();
     let device_code = device_code.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(expires_in);
         let mut wait = tokio::time::Duration::from_secs(interval.max(1));
@@ -86,7 +91,6 @@ pub async fn poll_for_token(
                 return Err(ApiError::Other("device code expired".to_owned()));
             }
 
-            let clients = client::get();
             let response = clients
                 .microsoft
                 .post(clients.url(auth::TOKEN_URL))
@@ -110,11 +114,15 @@ pub async fn poll_for_token(
 }
 
 /// Silently exchanges a refresh token for a new MSA token.
-pub async fn refresh_token(client_id: &str, refresh_token: &str) -> Result<auth::MicrosoftToken> {
+pub async fn refresh_token(
+    clients: &client::Clients,
+    client_id: &str,
+    refresh_token: &str,
+) -> Result<auth::MicrosoftToken> {
     let client_id = client_id.to_owned();
     let refresh_token = refresh_token.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
-        let clients = client::get();
         let response = clients
             .microsoft
             .post(clients.url(auth::TOKEN_URL))

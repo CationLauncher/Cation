@@ -399,7 +399,7 @@ impl DownloadView {
         cx.notify();
         self.reload_task = cx.spawn_in(window, async move |this, cx| {
             let result = runtime::run(async move {
-                let manifest = version_manifest().await?;
+                let manifest = version_manifest(cation_core::net::client::get()).await?;
                 Ok(manifest
                     .versions
                     .iter()
@@ -466,7 +466,13 @@ impl DownloadView {
 
         self.install_task = cx.spawn_in(window, async move |this, cx| {
             let (sender, receiver) = smol::channel::unbounded::<InstallProgress>();
-            let install = install_remote(game_dir, id.clone(), HostInfo::detect(), Some(sender));
+            let install = install_remote(
+                cation_core::net::client::get(),
+                game_dir,
+                id.clone(),
+                HostInfo::detect(),
+                Some(sender),
+            );
             let progress = async {
                 let mut rate = Rate::default();
                 let mut stage = InstallStage::Version;

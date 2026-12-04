@@ -44,19 +44,25 @@ pub struct Catalog {
 ///
 /// A component whose manifest carries no JVM is left out: `minecraft-java-exe`
 /// is a launcher stub, not a runtime.
-pub async fn available(game_dir: &Path, host: &HostInfo) -> Result<Catalog, ApiError> {
+pub async fn available(
+    clients: &crate::net::client::Clients,
+    game_dir: &Path,
+    host: &HostInfo,
+) -> Result<Catalog, ApiError> {
     let root = managed::runtime_root(game_dir);
     let host = host.clone();
     let native = java_runtime::platforms(host.os_name, host.os_arch)
         .first()
         .copied();
+    let clients = clients.clone();
     runtime::run(async move {
-        let index = java_runtime::index().await?;
+        let index = java_runtime::index(&clients).await?;
         let mut set = tokio::task::JoinSet::new();
         for row in candidates(index, &host) {
             let root = root.clone();
+            let clients = clients.clone();
             set.spawn(async move {
-                let manifest = java_runtime::component_manifest(&row.manifest).await?;
+                let manifest = java_runtime::component_manifest(&clients, &row.manifest).await?;
                 let Some(size) = jvm_size(&manifest.files) else {
                     return Ok(None);
                 };
@@ -185,10 +191,11 @@ pub struct MojangProvider;
 impl MojangProvider {
     /// Fetches the manifest for `component`, with the platform it came from.
     async fn manifest(
+        clients: &crate::net::client::Clients,
         component: &str,
         host: &HostInfo,
     ) -> Result<(&'static str, RuntimeManifest), ApiError> {
-        let index = java_runtime::index().await?;
+        let index = java_runtime::index(clients).await?;
         let platform = java_runtime::platform_for(index, component, host).ok_or_else(|| {
             ApiError::NotFound(format!(
                 "Java runtime {component} for {}-{}",
@@ -198,7 +205,7 @@ impl MojangProvider {
         let entry = index[platform][component].first().ok_or_else(|| {
             ApiError::NotFound(format!("Java runtime {component} for {platform}"))
         })?;
-        let manifest = java_runtime::component_manifest(&entry.manifest).await?;
+        let manifest = java_runtime::component_manifest(clients, &entry.manifest).await?;
         Ok((platform, manifest))
     }
 }
@@ -214,11 +221,12 @@ impl super::Provider for MojangProvider {
 
     fn available<'a>(
         &'a self,
+        clients: &'a crate::net::client::Clients,
         game_dir: &'a Path,
         host: &'a HostInfo,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::OfferList> + Send + 'a>> {
         Box::pin(async move {
-            let listed = match available(game_dir, host).await {
+            let listed = match available(clients, game_dir, host).await {
                 Ok(catalog) => catalog,
                 Err(err) => {
                     tracing::warn!("cannot list Mojang runtimes: {err}");
@@ -251,6 +259,7 @@ impl super::Provider for MojangProvider {
 
     fn install<'a>(
         &'a self,
+        clients: &'a crate::net::client::Clients,
         game_dir: &'a Path,
         offer: &'a super::Offer,
         host: &'a HostInfo,
@@ -261,14 +270,18 @@ impl super::Provider for MojangProvider {
         Box::pin(async move {
             // The manifest can fall back to another platform, and the install
             // has to land under the one it actually came from.
-            let (platform, manifest) = Self::manifest(&offer.reference, host).await?;
+            let (platform, manifest) = Self::manifest(clients, &offer.reference, host).await?;
             let install_root =
                 managed::install_root(&managed::runtime_root(game_dir), &offer.id, platform)
                     .ok_or_else(|| ApiError::Other("unsafe runtime name".to_owned()))?;
-            let outcome =
-                crate::java::install::install_manifest(&install_root, &manifest, on_progress)
-                    .await
-                    .map_err(|err| ApiError::Other(err.to_string()))?;
+            let outcome = crate::java::install::install_manifest(
+                clients,
+                &install_root,
+                &manifest,
+                on_progress,
+            )
+            .await
+            .map_err(|err| ApiError::Other(err.to_string()))?;
             Ok(super::Installed {
                 files: outcome.files,
                 bytes: outcome.bytes,

@@ -61,8 +61,12 @@ pub struct Xui {
 }
 
 /// `POST /user/authenticate` with `RpsTicket = "d=<msa_token>"`.
-pub async fn user_authenticate(msa_token: &str) -> Result<TokenResponse> {
+pub async fn user_authenticate(
+    clients: &client::Clients,
+    msa_token: &str,
+) -> Result<TokenResponse> {
     let msa_token = msa_token.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
         let request = UserAuthenticateRequest {
             properties: UserAuthenticateProperties {
@@ -73,7 +77,6 @@ pub async fn user_authenticate(msa_token: &str) -> Result<TokenResponse> {
             relying_party: "http://auth.xboxlive.com",
             token_type: "JWT",
         };
-        let clients = client::get();
         let response = clients
             .microsoft
             .post(clients.url(USER_AUTH_URL))
@@ -87,8 +90,12 @@ pub async fn user_authenticate(msa_token: &str) -> Result<TokenResponse> {
 }
 
 /// `POST /xsts/authorize`, returning the XSTS token and `uhs`.
-pub async fn xsts_authorize(xbl_token: &str) -> Result<(String, String)> {
+pub async fn xsts_authorize(
+    clients: &client::Clients,
+    xbl_token: &str,
+) -> Result<(String, String)> {
     let xbl_token = xbl_token.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
         let request = XstsAuthorizeRequest {
             properties: XstsAuthorizeProperties {
@@ -98,7 +105,6 @@ pub async fn xsts_authorize(xbl_token: &str) -> Result<(String, String)> {
             relying_party: "rp://api.minecraftservices.com/",
             token_type: "JWT",
         };
-        let clients = client::get();
         let response = clients
             .microsoft
             .post(clients.url(XSTS_AUTH_URL))

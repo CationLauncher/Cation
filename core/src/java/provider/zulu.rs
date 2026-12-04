@@ -44,14 +44,16 @@ impl Provider for ZuluProvider {
 
     fn available<'a>(
         &'a self,
+        clients: &'a crate::net::client::Clients,
         game_dir: &'a Path,
         host: &'a HostInfo,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = OfferList> + Send + 'a>> {
-        Box::pin(async move { list(game_dir, host).await })
+        Box::pin(async move { list(clients, game_dir, host).await })
     }
 
     fn install<'a>(
         &'a self,
+        clients: &'a crate::net::client::Clients,
         game_dir: &'a Path,
         offer: &'a Offer,
         host: &'a HostInfo,
@@ -59,8 +61,8 @@ impl Provider for ZuluProvider {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<super::Installed>> + Send + 'a>>
     {
         Box::pin(async move {
-            let resolved = archive(&offer.reference).await?;
-            let files = install(game_dir, offer, host, &resolved, on_progress).await?;
+            let resolved = archive(clients, &offer.reference).await?;
+            let files = install(clients, game_dir, offer, host, &resolved, on_progress).await?;
             Ok(super::Installed {
                 files,
                 bytes: offer.size,
@@ -73,7 +75,11 @@ impl Provider for ZuluProvider {
 ///
 /// One request covers every feature release; narrowing it to the majors
 /// Minecraft needs happens here.
-async fn list(game_dir: &Path, host: &HostInfo) -> OfferList {
+async fn list(
+    clients: &crate::net::client::Clients,
+    game_dir: &Path,
+    host: &HostInfo,
+) -> OfferList {
     // A host with no platform key cannot run what it installs, so nothing is
     // offered rather than a build the launcher would never find.
     let platform_key = managed::platform_for(host);
@@ -92,7 +98,9 @@ async fn list(game_dir: &Path, host: &HostInfo) -> OfferList {
         archive_kind.as_str(),
     );
 
-    let Ok(body) = runtime::run(async move { fetch_json(&query).await }).await else {
+    let clients_for_fetch = clients.clone();
+    let Ok(body) = runtime::run(async move { fetch_json(&clients_for_fetch, &query).await }).await
+    else {
         return OfferList {
             offers: Vec::new(),
             failed: true,
@@ -139,11 +147,12 @@ async fn list(game_dir: &Path, host: &HostInfo) -> OfferList {
 }
 
 /// Resolves the download link and digest of one build.
-async fn archive(id: &str) -> Result<ZuluArchive> {
+async fn archive(clients: &crate::net::client::Clients, id: &str) -> Result<ZuluArchive> {
     let id = id.to_owned();
+    let clients = clients.clone();
     let body = runtime::run(async move {
         let url = format!("{PACKAGE_URL}/{id}");
-        fetch_json(&url).await
+        fetch_json(&clients, &url).await
     })
     .await?;
     let detail: Detail = serde_json::from_value(body)?;
@@ -164,6 +173,7 @@ async fn archive(id: &str) -> Result<ZuluArchive> {
 
 /// Unpacks one build under the game directory's runtime folder.
 async fn install(
+    clients: &crate::net::client::Clients,
     game_dir: &Path,
     offer: &Offer,
     host: &HostInfo,
@@ -178,6 +188,7 @@ async fn install(
     };
     let archive = archive.clone();
     let archive_kind = Format::zulu(host);
+    let clients = clients.clone();
     let size = offer.size;
     runtime::run(async move {
         // Swapped in one step, so a failure leaves nothing under the final
@@ -195,7 +206,7 @@ async fn install(
         };
         let unpacked = staging.join("unpacked");
         let prepared = async {
-            download_archive(&file, &archive, size, on_progress).await?;
+            download_archive(&clients, &file, &archive, size, on_progress).await?;
             crate::java::archive::extract(&file, archive_kind, &unpacked).await?;
             let _ = std::fs::remove_file(&file);
             Ok::<_, ApiError>(())
@@ -225,6 +236,7 @@ async fn install(
 
 /// Fetches the archive, checking it against its SHA-256.
 async fn download_archive(
+    clients: &crate::net::client::Clients,
     path: &Path,
     archive: &ZuluArchive,
     size: u64,
@@ -239,7 +251,7 @@ async fn download_archive(
             }
         })
     };
-    crate::net::download::download(&archive.url, path, &object, &budget, &on_bytes).await
+    crate::net::download::download(clients, &archive.url, path, &object, &budget, &on_bytes).await
 }
 
 pub fn component(major: u32) -> String {
@@ -264,8 +276,7 @@ fn foojay_arch(os_arch: &str) -> Result<&'static str> {
     }
 }
 
-async fn fetch_json(url: &str) -> Result<Value> {
-    let clients = client::get();
+async fn fetch_json(clients: &crate::net::client::Clients, url: &str) -> Result<Value> {
     let response = clients
         .minecraft
         .get(clients.url(url))

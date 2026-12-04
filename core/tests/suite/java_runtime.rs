@@ -4,12 +4,11 @@
 //! URL latched by `api.rs`; one shared server serves every case, because that
 //! URL can only be set once per process.
 
-mod common;
-
+use crate::common::{TempDir, clients_for, sha1_hex};
 use cation_core::java::provider::Installed;
 use cation_core::java::provider::{self, Offer};
 use cation_core::launcher::HostInfo;
-use common::{TempDir, set_api_base, sha1_hex};
+use cation_core::net::client::Clients;
 use tokio::sync::OnceCell;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -22,6 +21,7 @@ static SERVER: OnceCell<MockServer> = OnceCell::const_new();
 
 /// Installs through the provider, which is the path the download page takes.
 async fn install_component(
+    clients: &Clients,
     root: &std::path::Path,
     component: &str,
     host: &HostInfo,
@@ -38,7 +38,7 @@ async fn install_component(
     };
     provider::find("mojang")
         .ok_or_else(|| "no mojang provider".to_owned())?
-        .install(root, &offer, host, progress)
+        .install(clients, root, &offer, host, progress)
         .await
         .map_err(|err| err.to_string())
 }
@@ -48,7 +48,6 @@ async fn server() -> &'static MockServer {
     SERVER
         .get_or_init(|| async {
             let server = MockServer::start().await;
-            set_api_base(&server.uri(), "");
             mount(&server).await;
             server
         })
@@ -155,11 +154,11 @@ async fn mount(server: &MockServer) {
 
 #[tokio::test]
 async fn installs_and_decodes_compressed_bodies() {
-    server().await;
+    let clients = clients_for(server().await, "");
     let root = TempDir::new("cation-java", "install");
 
     let host = HostInfo::new("windows", "10.0", "amd64");
-    let outcome = install_component(root.path(), "test-runtime", &host, None)
+    let outcome = install_component(&clients, root.path(), "test-runtime", &host, None)
         .await
         .unwrap();
     assert_eq!(outcome.files, 3, "two compressed files and one plain");
@@ -217,7 +216,7 @@ async fn installs_and_decodes_compressed_bodies() {
     assert!(text.contains("readme.txt /#// "), "cache records the file");
 
     // A second install fetches nothing.
-    let again = install_component(root.path(), "test-runtime", &host, None)
+    let again = install_component(&clients, root.path(), "test-runtime", &host, None)
         .await
         .unwrap();
     assert_eq!(again.bytes, 0, "nothing is downloaded the second time");
@@ -226,11 +225,11 @@ async fn installs_and_decodes_compressed_bodies() {
 
 #[tokio::test]
 async fn an_unknown_component_fails_without_touching_disk() {
-    let _ = server().await;
+    let clients = clients_for(server().await, "");
     let root = TempDir::new("cation-java", "miss");
 
     let host = HostInfo::new("windows", "10.0", "amd64");
-    let err = install_component(root.path(), "absent-runtime", &host, None)
+    let err = install_component(&clients, root.path(), "absent-runtime", &host, None)
         .await
         .unwrap_err();
     assert!(err.contains("absent-runtime"), "got: {err}");
@@ -239,12 +238,12 @@ async fn an_unknown_component_fails_without_touching_disk() {
 
 #[tokio::test]
 async fn an_arm64_host_falls_back_to_the_x64_build() {
-    let _ = server().await;
+    let clients = clients_for(server().await, "");
     let root = TempDir::new("cation-java", "arm");
 
     // windows-arm64 is absent from the index, so the x64 entry has to be used.
     let host = HostInfo::new("windows", "10.0", "aarch64");
-    let outcome = install_component(root.path(), "test-runtime", &host, None)
+    let outcome = install_component(&clients, root.path(), "test-runtime", &host, None)
         .await
         .unwrap();
     assert_eq!(outcome.files, 3);
@@ -259,11 +258,11 @@ async fn an_arm64_host_falls_back_to_the_x64_build() {
 
 #[tokio::test]
 async fn a_component_with_no_candidates_fails() {
-    let _ = server().await;
+    let clients = clients_for(server().await, "");
     let root = TempDir::new("cation-java", "empty");
 
     let host = HostInfo::new("windows", "10.0", "amd64");
-    let err = install_component(root.path(), "empty-runtime", &host, None)
+    let err = install_component(&clients, root.path(), "empty-runtime", &host, None)
         .await
         .unwrap_err();
     assert!(err.contains("empty-runtime"), "got: {err}");

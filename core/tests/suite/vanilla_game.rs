@@ -4,14 +4,10 @@
 //! contains `install` as a setup program and refuses to start it without
 //! elevation, which would break `cargo test` on that platform.
 //!
-//! A separate test binary keeps this from sharing the shared server in
-//! `api.rs`, since the API base URL is process-global. The tests within this
-//! binary share that same global, so `serial()` guards each of them.
+//! Each test brings its own server, so the tests run in parallel.
 
-mod common;
-
+use crate::common::{TempDir, clients_for, json, sha1_hex};
 use cation_core::launcher::{HostInfo, install_remote};
-use common::{TempDir, json, serial, set_api_base, sha1_hex};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -147,13 +143,13 @@ fn host() -> HostInfo {
 
 #[tokio::test]
 async fn installs_every_file_and_reports_progress() {
-    let _guard = serial().await;
     let server = MockServer::start().await;
     let game_dir = mount(&server, "full").await;
-    set_api_base(&server.uri(), "");
+    let clients = clients_for(&server, "");
 
     let (sender, receiver) = smol::channel::unbounded();
     let outcome = install_remote(
+        &clients,
         game_dir.path().to_path_buf(),
         "1.21-test".to_owned(),
         host(),
@@ -217,12 +213,12 @@ async fn installs_every_file_and_reports_progress() {
 
 #[tokio::test]
 async fn a_repeat_install_fetches_nothing() {
-    let _guard = serial().await;
     let server = MockServer::start().await;
     let game_dir = mount(&server, "repeat").await;
-    set_api_base(&server.uri(), "");
+    let clients = clients_for(&server, "");
 
     let first = install_remote(
+        &clients,
         game_dir.path().to_path_buf(),
         "1.21-test".to_owned(),
         host(),
@@ -232,6 +228,7 @@ async fn a_repeat_install_fetches_nothing() {
     .unwrap();
     assert!(first.bytes > 0);
     let second = install_remote(
+        &clients,
         game_dir.path().to_path_buf(),
         "1.21-test".to_owned(),
         host(),
@@ -251,13 +248,13 @@ async fn a_repeat_install_fetches_nothing() {
 
 #[tokio::test]
 async fn a_transient_failure_is_retried() {
-    let _guard = serial().await;
     let server = MockServer::start().await;
     // Two 503s, then the real body: within the three attempts allowed.
     let game_dir = mount_with(&server, "retry", 2, JAR).await;
-    set_api_base(&server.uri(), "");
+    let clients = clients_for(&server, "");
 
     let outcome = install_remote(
+        &clients,
         game_dir.path().to_path_buf(),
         "1.21-test".to_owned(),
         host(),
@@ -277,14 +274,14 @@ async fn a_transient_failure_is_retried() {
 
 #[tokio::test]
 async fn a_checksum_mismatch_is_not_retried() {
-    let _guard = serial().await;
     let server = MockServer::start().await;
     // Same length as JAR, so the download completes and only the checksum
     // disagrees; a short body would fail on length instead.
     let game_dir = mount_with(&server, "badsum", 0, b"client-jaz").await;
-    set_api_base(&server.uri(), "");
+    let clients = clients_for(&server, "");
 
     let err = install_remote(
+        &clients,
         game_dir.path().to_path_buf(),
         "1.21-test".to_owned(),
         host(),
@@ -300,12 +297,12 @@ async fn a_checksum_mismatch_is_not_retried() {
 
 #[tokio::test]
 async fn reports_an_unknown_version() {
-    let _guard = serial().await;
     let server = MockServer::start().await;
     let game_dir = mount(&server, "missing").await;
-    set_api_base(&server.uri(), "");
+    let clients = clients_for(&server, "");
 
     let err = install_remote(
+        &clients,
         game_dir.path().to_path_buf(),
         "0.0-missing".to_owned(),
         host(),

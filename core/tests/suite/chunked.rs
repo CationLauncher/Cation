@@ -1,18 +1,15 @@
 //! Range downloads over a chunked (no `Content-Length`) response.
 //!
 //! wiremock always sets a length, so this uses a hand-written TCP server that
-//! frames each piece as `Transfer-Encoding: chunked`. One test, because the
-//! HTTP client pool latches the first base URL it sees.
-
-mod common;
+//! frames each piece as `Transfer-Encoding: chunked`.
 
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::common::{TempDir, body, clients_at, noop, recorder, sha1_hex};
 use cation_core::net::download;
-use common::{TempDir, body, noop, recorder, set_api_base, sha1_hex};
 use tokio::sync::Semaphore;
 
 /// Parses `bytes=start-end` or the open-ended `bytes=start-`, which runs to the
@@ -144,13 +141,14 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     let whole = body(1024 * 1024);
     let served = serve(honoured.clone(), whole.clone());
     let url = served.url.clone();
-    set_api_base(&url, "");
+    let clients = clients_at(&url, "");
     let budget = Arc::new(Semaphore::new(8));
 
     // A chunked 206 still fills each piece at its own offset.
     let dir = TempDir::new("cation-chunked", "split");
     let split = dir.file();
     download::download(
+        &clients,
         &format!("{url}/honoured"),
         &split,
         &download::Object::raw(sha1_hex(&honoured), honoured.len() as u64),
@@ -174,6 +172,7 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     let dir = TempDir::new("cation-chunked", "ignored");
     let ignored = dir.file();
     download::download(
+        &clients,
         &format!("{url}/ignored"),
         &ignored,
         &download::Object::raw(sha1_hex(&whole), whole.len() as u64),
@@ -198,6 +197,7 @@ async fn chunked_bodies_fill_ranges_and_fall_back() {
     let flaky = dir.file();
     let (on_bytes, highest, _) = recorder();
     download::download(
+        &clients,
         &format!("{url}/flaky"),
         &flaky,
         &download::Object::raw(sha1_hex(&honoured), honoured.len() as u64),

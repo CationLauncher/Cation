@@ -1,6 +1,7 @@
-//! HTTP client pool and external API integrations.
+//! HTTP client pools and external API integrations.
 //!
-//! Clients are held in a `OnceLock`.
+//! Every request takes the [`client::Clients`] it should use; the application
+//! keeps one, a test builds its own.
 
 pub mod auth;
 pub mod client;

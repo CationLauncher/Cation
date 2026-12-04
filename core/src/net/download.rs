@@ -45,8 +45,7 @@ pub fn is_current(path: &Path, size: u64) -> bool {
 }
 
 /// Fetches a URL into memory, verifying its SHA1.
-pub async fn fetch(url: &str, sha1: &str) -> Result<Vec<u8>> {
-    let clients = client::get();
+pub async fn fetch(clients: &client::Clients, url: &str, sha1: &str) -> Result<Vec<u8>> {
     let response = clients.minecraft.get(clients.url(url)).send().await?;
     let bytes = client::check_status(response).await?.bytes().await?;
     let actual = sha1_hex(&bytes);
@@ -112,6 +111,7 @@ impl Object {
 /// leaves a truncated file under the final name. Large files are split across
 /// the connections `budget` has free, so callers cap sockets, not files.
 pub async fn download(
+    clients: &client::Clients,
     url: &str,
     path: &Path,
     object: &Object,
@@ -122,7 +122,7 @@ pub async fn download(
     let mut delay = BACKOFF;
     let mut attempt = 1;
     loop {
-        match download_once(url, &part, object, budget, on_bytes).await {
+        match download_once(clients, url, &part, object, budget, on_bytes).await {
             Ok(()) => break,
             Err(err) if attempt < ATTEMPTS && is_retryable(&err) => {
                 tracing::warn!("download of {url} failed (attempt {attempt}): {err}");
@@ -200,6 +200,7 @@ fn is_retryable(err: &ApiError) -> bool {
 }
 
 async fn download_once(
+    clients: &client::Clients,
     url: &str,
     part: &Path,
     object: &Object,
@@ -215,7 +216,7 @@ async fn download_once(
     let mut whole = None;
     let mut ranged = false;
     if size >= 2 * MIN_PIECE {
-        match segments(url, part, size, budget, on_bytes).await? {
+        match segments(clients, url, part, size, budget, on_bytes).await? {
             Split::Ranged => ranged = true,
             Split::Whole(body) => whole = Some(body),
         }
@@ -225,7 +226,7 @@ async fn download_once(
             .acquire_owned()
             .await
             .map_err(|_| ApiError::Other("download budget closed".to_owned()))?;
-        let result = stream(url, part, size, on_bytes, whole).await;
+        let result = stream(clients, url, part, size, on_bytes, whole).await;
         drop(permit);
         result?;
     }
@@ -241,8 +242,7 @@ enum Split {
 }
 
 /// Opens a body for `url`.
-async fn request_body(url: &str) -> Result<reqwest::Response> {
-    let clients = client::get();
+async fn request_body(clients: &client::Clients, url: &str) -> Result<reqwest::Response> {
     // The size in the manifest describes the file, not a compressed body.
     client::check_status(
         clients
@@ -260,6 +260,7 @@ async fn request_body(url: &str) -> Result<reqwest::Response> {
 /// `first` is a body the caller already opened, so a server that answers a
 /// range with the whole file is not asked twice.
 async fn stream(
+    clients: &client::Clients,
     url: &str,
     part: &Path,
     size: u64,
@@ -268,7 +269,7 @@ async fn stream(
 ) -> Result<()> {
     let mut body = match first {
         Some(body) => body,
-        None => request_body(url).await?,
+        None => request_body(clients, url).await?,
     };
     let mut file = std::fs::File::create(part)?;
     let mut written = 0;
@@ -419,6 +420,7 @@ fn claim(segments: &mut Vec<Segment>) -> Option<usize> {
 /// A server that answers a range with the whole body hands it back, so the
 /// caller can stream it instead of asking again.
 async fn segments(
+    clients: &client::Clients,
     url: &str,
     part: &Path,
     size: u64,
@@ -469,10 +471,11 @@ async fn segments(
                 let file = Arc::clone(&file);
                 let segments = Arc::clone(&segments);
                 let on_bytes = Arc::clone(on_bytes);
+                let clients = clients.clone();
                 workers.spawn(async move {
                     // Held for the connection's lifetime.
                     let _permit = permit;
-                    piece(&url, &file, &segments, &on_bytes).await
+                    piece(&clients, &url, &file, &segments, &on_bytes).await
                 });
             }
             else => break,
@@ -503,6 +506,7 @@ async fn segments(
 /// download runs hundreds of pieces, so one flaky connection would otherwise
 /// throw away everything already on disk.
 async fn piece(
+    clients: &client::Clients,
     url: &str,
     file: &std::fs::File,
     segments: &Mutex<Vec<Segment>>,
@@ -520,7 +524,7 @@ async fn piece(
         }
         // Bytes arriving mean the connection works, so its budget resets and
         // the next round continues from where this one stopped.
-        let failure = match fetch_piece(url, file, segments, index, on_bytes).await {
+        let failure = match fetch_piece(clients, url, file, segments, index, on_bytes).await {
             Ok(received) if received > 0 => {
                 failures = 0;
                 delay = BACKOFF;
@@ -553,6 +557,7 @@ async fn piece(
 /// Returns how many bytes landed, which is zero when the connection ended
 /// without delivering any.
 async fn fetch_piece(
+    clients: &client::Clients,
     url: &str,
     file: &std::fs::File,
     segments: &Mutex<Vec<Segment>>,
@@ -560,7 +565,6 @@ async fn fetch_piece(
     on_bytes: &OnBytes,
 ) -> Result<u64, PieceError> {
     let (pos, end) = bounds(segments, index);
-    let clients = client::get();
     let response = clients
         .minecraft
         .get(clients.url(url))

@@ -49,6 +49,7 @@ enum Local {
 /// The tree is removed when anything fails, so no partial runtime survives
 /// under the final name.
 pub(crate) async fn install_manifest(
+    clients: &crate::net::client::Clients,
     install_root: &Path,
     manifest: &RuntimeManifest,
     on_progress: Option<OnProgress>,
@@ -58,8 +59,9 @@ pub(crate) async fn install_manifest(
         .map_or_else(|| install_root.to_path_buf(), Path::to_path_buf);
     let manifest = manifest.clone();
     let install_root = install_root.to_path_buf();
+    let clients = clients.clone();
     let result = runtime::run(async move {
-        install_into(&install_root, &manifest, on_progress)
+        install_into(&clients, &install_root, &manifest, on_progress)
             .await
             .map_err(|err| ApiError::Other(err.to_string()))
     })
@@ -74,6 +76,7 @@ pub(crate) async fn install_manifest(
 }
 
 async fn install_into(
+    clients: &crate::net::client::Clients,
     install_root: &Path,
     manifest: &RuntimeManifest,
     on_progress: Option<OnProgress>,
@@ -123,7 +126,7 @@ async fn install_into(
     for dir in dirs {
         std::fs::create_dir_all(dir)?;
     }
-    let outcome = jobs::run(jobs, CONCURRENCY, on_progress).await?;
+    let outcome = jobs::run(clients, jobs, CONCURRENCY, on_progress).await?;
     // A link is copied on a platform without symlinks, so its target has to be
     // on disk first.
     let links_written = !links.is_empty();

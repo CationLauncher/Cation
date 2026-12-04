@@ -256,7 +256,12 @@ impl HomeView {
                     None
                 }
             };
-            let login = auth::authenticate(&client_id, refresh_token.as_deref(), sender);
+            let login = auth::authenticate(
+                cation_core::net::client::get(),
+                &client_id,
+                refresh_token.as_deref(),
+                sender,
+            );
             let push = async move {
                 while receiver.changed().await.is_ok() {
                     let state = receiver.borrow().clone();

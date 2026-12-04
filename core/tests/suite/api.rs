@@ -4,26 +4,28 @@
 //! URL encoding, SHA1 verification, deserialization, the login chain, and
 //! execution from a non-Tokio executor.
 
-mod common;
-
-use common::{json, set_api_base, sha1_hex};
+use crate::common::{clients_for, json, sha1_hex};
+use cation_core::net::client::Clients;
 use tokio::sync::OnceCell;
 use wiremock::matchers::{body_string_contains, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static SERVER: OnceCell<MockServer> = OnceCell::const_new();
 
-/// Shared server with every mock mounted once, so parallel tests do not race
-/// on the global client pool or `CATION_API_BASE_URL`.
+/// Shared server with every mock mounted once; each test takes its own pools.
 async fn server() -> &'static MockServer {
     SERVER
         .get_or_init(|| async {
             let server = MockServer::start().await;
-            set_api_base(&server.uri(), "test-api-key");
             mount_all(&server).await;
             server
         })
         .await
+}
+
+/// Pools pointed at [`server`], owned by the caller so tests stay independent.
+async fn api() -> Clients {
+    clients_for(server().await, "test-api-key")
 }
 
 fn version_body() -> &'static str {
@@ -169,18 +171,19 @@ fn login_sender() -> tokio::sync::watch::Sender<cation_core::net::auth::LoginSta
 }
 
 async fn authenticate(
+    clients: &Clients,
     client_id: &str,
     refresh: Option<&str>,
 ) -> cation_core::net::auth::LoginOutcome {
-    cation_core::net::auth::authenticate(client_id, refresh, login_sender())
+    cation_core::net::auth::authenticate(clients, client_id, refresh, login_sender())
         .await
         .unwrap()
 }
 
 #[tokio::test]
 async fn version_manifest_and_client_json_with_sha1() {
-    server().await;
-    let manifest = cation_core::net::minecraft::version_manifest()
+    let api = api().await;
+    let manifest = cation_core::net::minecraft::version_manifest(&api)
         .await
         .unwrap();
     assert_eq!(manifest.latest.release, "1.21");
@@ -188,7 +191,7 @@ async fn version_manifest_and_client_json_with_sha1() {
     assert!(manifest.find("1.20").is_some());
     assert!(manifest.find("0.0").is_none());
 
-    let client = cation_core::net::minecraft::client_json("1.21")
+    let client = cation_core::net::minecraft::client_json(&api, "1.21")
         .await
         .unwrap();
     assert_eq!(client.id, "1.21");
@@ -197,8 +200,9 @@ async fn version_manifest_and_client_json_with_sha1() {
 
 #[tokio::test]
 async fn curseforge_search_url_encodes_filter() {
-    server().await;
+    let api = api().await;
     let response = cation_core::net::curseforge::search_mods(
+        &api,
         cation_core::models::curseforge::ClassId::Mod,
         "Create: Ratatouille",
         cation_core::models::curseforge::ModsSearchSortField::Featured,
@@ -213,18 +217,20 @@ async fn curseforge_search_url_encodes_filter() {
 
 #[tokio::test]
 async fn curseforge_non_2xx_returns_none() {
-    server().await;
-    let result =
-        cation_core::net::curseforge::categories(cation_core::models::curseforge::ClassId::Mod)
-            .await
-            .unwrap();
+    let api = api().await;
+    let result = cation_core::net::curseforge::categories(
+        &api,
+        cation_core::models::curseforge::ClassId::Mod,
+    )
+    .await
+    .unwrap();
     assert!(result.is_none());
 }
 
 #[tokio::test]
 async fn forge_metadata_parses_versions() {
-    server().await;
-    let versions = cation_core::net::forge::forge_versions().await.unwrap();
+    let api = api().await;
+    let versions = cation_core::net::forge::forge_versions(&api).await.unwrap();
     assert_eq!(versions.len(), 2);
     assert_eq!(versions[0].minecraft_version_string, "1.20.1");
     assert_eq!(versions[0].version_string, "47.2.0");
@@ -232,8 +238,8 @@ async fn forge_metadata_parses_versions() {
 
 #[tokio::test]
 async fn request_device_code_reports_user_code() {
-    server().await;
-    let auth = cation_core::net::auth::device_code::request_device_code("probe-client")
+    let api = api().await;
+    let auth = cation_core::net::auth::device_code::request_device_code(&api, "probe-client")
         .await
         .unwrap();
     assert_eq!(auth.user_code, "ABCD1234");
@@ -241,10 +247,10 @@ async fn request_device_code_reports_user_code() {
 
 #[tokio::test]
 async fn authenticate_failure_sends_failed_state() {
-    server().await;
+    let api = api().await;
     let (sender, mut receiver) =
         tokio::sync::watch::channel(cation_core::net::auth::LoginState::Idle);
-    let result = cation_core::net::auth::authenticate("fail-client", None, sender).await;
+    let result = cation_core::net::auth::authenticate(&api, "fail-client", None, sender).await;
     assert!(result.is_err());
     assert!(matches!(
         *receiver.borrow_and_update(),
@@ -254,9 +260,9 @@ async fn authenticate_failure_sends_failed_state() {
 
 #[tokio::test]
 async fn full_login_chain_returns_profile_and_refresh_token() {
-    server().await;
+    let api = api().await;
     let (sender, receiver) = tokio::sync::watch::channel(cation_core::net::auth::LoginState::Idle);
-    let outcome = cation_core::net::auth::authenticate("full-client", None, sender)
+    let outcome = cation_core::net::auth::authenticate(&api, "full-client", None, sender)
         .await
         .unwrap();
     assert_eq!(outcome.profile.name, "Steve");
@@ -273,8 +279,8 @@ async fn full_login_chain_returns_profile_and_refresh_token() {
 
 #[tokio::test]
 async fn refresh_token_is_reused_for_silent_login() {
-    server().await;
-    let outcome = authenticate("refresh-client", Some("old-refresh")).await;
+    let api = api().await;
+    let outcome = authenticate(&api, "refresh-client", Some("old-refresh")).await;
     assert_eq!(outcome.profile.name, "Steve");
     // A new refresh token from the response takes precedence.
     assert_eq!(outcome.refresh_token.as_deref(), Some("rotated"));
@@ -284,8 +290,8 @@ async fn refresh_token_is_reused_for_silent_login() {
 fn works_without_a_tokio_runtime() {
     // Drive the full login chain on a plain executor, as the GUI does.
     futures_lite::future::block_on(async {
-        server().await;
-        let outcome = authenticate("full-client", None).await;
+        let api = api().await;
+        let outcome = authenticate(&api, "full-client", None).await;
         assert_eq!(outcome.profile.name, "Steve");
         assert_eq!(outcome.refresh_token.as_deref(), Some("new-refresh"));
     });

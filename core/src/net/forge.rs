@@ -71,9 +71,9 @@ impl std::fmt::Display for ForgeVersion {
 }
 
 /// Fetches and parses maven-metadata.xml.
-pub async fn forge_versions() -> Result<Vec<ForgeVersion>> {
-    crate::net::runtime::run(async {
-        let clients = client::get();
+pub async fn forge_versions(clients: &client::Clients) -> Result<Vec<ForgeVersion>> {
+    let clients = clients.clone();
+    crate::net::runtime::run(async move {
         let response = clients
             .forge
             .get(clients.url(FORGE_METADATA_URL))

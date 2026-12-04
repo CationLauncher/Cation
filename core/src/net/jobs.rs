@@ -8,7 +8,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::net::download::{self, Object};
-use crate::net::{ApiError, Result};
+use crate::net::{ApiError, Result, client};
 
 /// Minimum interval between progress messages.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -40,6 +40,7 @@ pub type OnProgress = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 /// Downloads every job, reporting cumulative bytes.
 pub async fn run(
+    clients: &client::Clients,
     jobs: Vec<Job>,
     concurrency: usize,
     on_progress: Option<OnProgress>,
@@ -58,15 +59,23 @@ pub async fn run(
     let mut queue = JoinSet::new();
     for (index, job) in jobs.into_iter().enumerate() {
         let budget = Arc::clone(&budget);
+        let clients = clients.clone();
         let on_bytes: download::OnBytes = {
             let progress = Arc::clone(&progress);
             Arc::new(move |bytes| progress.update(index, bytes))
         };
         queue.spawn(async move {
             let size = job.size();
-            download::download(&job.url, &job.path, &job.object, &budget, &on_bytes)
-                .await
-                .map(|()| size)
+            download::download(
+                &clients,
+                &job.url,
+                &job.path,
+                &job.object,
+                &budget,
+                &on_bytes,
+            )
+            .await
+            .map(|()| size)
         });
     }
     while let Some(joined) = queue.join_next().await {
@@ -138,6 +147,10 @@ mod tests {
         dir
     }
 
+    fn clients(server: &MockServer) -> client::Clients {
+        client::Clients::at(server.uri(), "").unwrap()
+    }
+
     fn job(server: &MockServer, path: &Path) -> Job {
         Job {
             url: format!("{}/file", server.uri()),
@@ -168,6 +181,7 @@ mod tests {
             })
         };
         let outcome = run(
+            &clients(&server),
             vec![job(&server, &present), job(&server, &absent)],
             2,
             Some(on_progress),
@@ -198,9 +212,14 @@ mod tests {
             .await;
         let root = scratch("fail");
 
-        let err = run(vec![job(&server, &root.join("missing"))], 1, None)
-            .await
-            .unwrap_err();
+        let err = run(
+            &clients(&server),
+            vec![job(&server, &root.join("missing"))],
+            1,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert!(
             matches!(err, ApiError::Status(status, _) if status.as_u16() == 404),

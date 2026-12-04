@@ -15,7 +15,7 @@ use crate::launcher::game::{HostInfo, match_rules};
 use crate::models::minecraft::{Artifact, AssetIndexFile, AssetObject, Client, VersionInfo};
 use crate::net::download;
 use crate::net::minecraft::{asset_index, version_manifest};
-use crate::net::{ApiError, runtime};
+use crate::net::{ApiError, client, runtime};
 
 /// Download threads per install; a single large file may use them all.
 const CONCURRENCY: usize = 64;
@@ -104,12 +104,13 @@ struct Job {
 ///
 /// Call via [`install_remote`], which runs this on the network runtime.
 async fn install(
+    clients: &client::Clients,
     game_dir: &Path,
     id: &str,
     host: &HostInfo,
     sender: Option<Sender<InstallProgress>>,
 ) -> Result<InstallOutcome, InstallError> {
-    let info: VersionInfo = version_manifest()
+    let info: VersionInfo = version_manifest(clients)
         .await?
         .find(id)
         .cloned()
@@ -122,7 +123,7 @@ async fn install(
     // Version JSON keeps its original bytes: the game reads this file, and
     // re-serializing would drop fields this crate does not model.
     let json_path = version_dir.join(format!("{id}.json"));
-    let json_bytes = download::fetch(&info.url, &info.sha1).await?;
+    let json_bytes = download::fetch(clients, &info.url, &info.sha1).await?;
     std::fs::write(&json_path, &json_bytes)?;
     let client: Client = serde_json::from_slice(&json_bytes)?;
 
@@ -137,15 +138,31 @@ async fn install(
         sha1: jar.sha1.clone(),
         size: jar.size,
     }];
-    outcome.add(&run_jobs(version_jobs, InstallStage::Version, sender.as_ref()).await?);
+    outcome.add(
+        &run_jobs(
+            clients,
+            version_jobs,
+            InstallStage::Version,
+            sender.as_ref(),
+        )
+        .await?,
+    );
 
     let libraries_root = game_dir.join("libraries");
     let library_jobs = library_jobs(&client, host, &libraries_root)?;
-    outcome.add(&run_jobs(library_jobs, InstallStage::Libraries, sender.as_ref()).await?);
+    outcome.add(
+        &run_jobs(
+            clients,
+            library_jobs,
+            InstallStage::Libraries,
+            sender.as_ref(),
+        )
+        .await?,
+    );
 
     let assets_root = game_dir.join("assets");
     if let Some(index) = &client.asset_index {
-        let index_bytes = download::fetch(&index.url, &index.sha1).await?;
+        let index_bytes = download::fetch(clients, &index.url, &index.sha1).await?;
         let index_path = assets_root
             .join("indexes")
             .join(format!("{}.json", index.id));
@@ -154,7 +171,7 @@ async fn install(
         }
         std::fs::write(&index_path, &index_bytes)?;
 
-        let objects = asset_index(index).await?;
+        let objects = asset_index(clients, index).await?;
         // One object per hash: pre-1.6 indexes list the same sound under
         // `sound/`, `newsound/` and `sound3/`.
         let mut seen = HashSet::new();
@@ -164,7 +181,7 @@ async fn install(
             .filter(|object| seen.insert(object.hash.as_str()))
             .map(|object| asset_job(&assets_root, object))
             .collect();
-        outcome.add(&run_jobs(asset_jobs, InstallStage::Assets, sender.as_ref()).await?);
+        outcome.add(&run_jobs(clients, asset_jobs, InstallStage::Assets, sender.as_ref()).await?);
 
         // Legacy indexes need files reachable by name, which is only possible
         // once the hashed objects are on disk.
@@ -186,7 +203,7 @@ async fn install(
             sha1: file.sha1.clone(),
             size: file.size,
         }];
-        outcome.add(&run_jobs(jobs, InstallStage::Assets, sender.as_ref()).await?);
+        outcome.add(&run_jobs(clients, jobs, InstallStage::Assets, sender.as_ref()).await?);
     }
 
     if let Some(sender) = &sender {
@@ -312,6 +329,7 @@ fn map_legacy_assets(
 /// One budget serves the whole stage, so a large file spreads over all the
 /// threads once the others are done.
 async fn run_jobs(
+    clients: &client::Clients,
     jobs: Vec<Job>,
     stage: InstallStage,
     sender: Option<&Sender<InstallProgress>>,
@@ -340,6 +358,7 @@ async fn run_jobs(
     let mut queue = JoinSet::new();
     for job in pending {
         let budget = Arc::clone(&budget);
+        let clients = clients.clone();
         let on_bytes: download::OnBytes = {
             let progress = Arc::clone(&progress);
             // A per-file slot, so an absolute count replaces the last one.
@@ -348,7 +367,7 @@ async fn run_jobs(
         };
         queue.spawn(async move {
             let object = download::Object::raw(job.sha1, job.size);
-            download::download(&job.url, &job.path, &object, &budget, &on_bytes)
+            download::download(&clients, &job.url, &job.path, &object, &budget, &on_bytes)
                 .await
                 .map(|()| job.size)
         });
@@ -421,13 +440,15 @@ impl Progress {
 
 /// Runs an install on the network runtime so callers stay executor-agnostic.
 pub async fn install_remote(
+    clients: &client::Clients,
     game_dir: PathBuf,
     id: String,
     host: HostInfo,
     sender: Option<Sender<InstallProgress>>,
 ) -> Result<InstallOutcome, InstallError> {
+    let clients = clients.clone();
     runtime::run(async move {
-        install(&game_dir, &id, &host, sender)
+        install(&clients, &game_dir, &id, &host, sender)
             .await
             .map_err(|err| match err {
                 InstallError::Api(err) => err,

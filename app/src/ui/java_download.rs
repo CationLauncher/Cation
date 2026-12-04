@@ -306,7 +306,15 @@ impl JavaDownloadView {
         let provider_id = self.provider.clone();
         self.reload_task = cx.spawn_in(window, async move |this, cx| {
             let listed = match provider::find(&provider_id) {
-                Some(provider) => provider.available(&game_dir, &HostInfo::detect()).await,
+                Some(provider) => {
+                    provider
+                        .available(
+                            cation_core::net::client::get(),
+                            &game_dir,
+                            &HostInfo::detect(),
+                        )
+                        .await
+                }
                 None => OfferList {
                     offers: Vec::new(),
                     failed: true,
@@ -407,7 +415,13 @@ impl JavaDownloadView {
                 match provider::find(&provider_id) {
                     Some(provider) => {
                         provider
-                            .install(&game_dir, &row.offer, &host, Some(progress_sink))
+                            .install(
+                                cation_core::net::client::get(),
+                                &game_dir,
+                                &row.offer,
+                                &host,
+                                Some(progress_sink),
+                            )
                             .await
                     }
                     None => Err(cation_core::net::ApiError::Other(

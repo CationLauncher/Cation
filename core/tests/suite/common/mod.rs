@@ -1,20 +1,31 @@
 //! Helpers shared by the integration tests.
 //!
-//! Every integration test file is compiled as its own binary, so this module is
-//! built once per binary and each one uses only part of it.
-
-#![allow(dead_code)]
+//! All of them live in one binary, so every helper here is reachable from every
+//! test module.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cation_core::net::client;
+use cation_core::net::client::Clients;
 use cation_core::net::download::OnBytes;
+use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 
+/// Pools that answer every endpoint on `server`, one per test.
+///
+/// Nothing is shared: the origin lives in the returned value, so two tests can
+/// hold different servers at the same time and run in parallel.
+pub fn clients_for(server: &MockServer, api_key: &str) -> Clients {
+    clients_at(&server.uri(), api_key)
+}
+
+/// Pools for a bare origin, for a test that runs its own server.
+pub fn clients_at(origin: &str, api_key: &str) -> Clients {
+    Clients::at(origin, api_key).expect("failed to build test clients")
+}
+
 /// Lowercase hex SHA1, the digest the launcher verifies downloads against.
-#[allow(unused_imports)] // Only some binaries of the shared helper module hash with SHA1.
 pub use cation_core::net::download::sha1_hex;
 
 /// Lowercase hex SHA256, the digest the Zulu provider publishes instead.
@@ -63,39 +74,6 @@ pub fn recorder() -> (OnBytes, Arc<AtomicUsize>, Arc<AtomicUsize>) {
 
 pub fn json(body: serde_json::Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(body)
-}
-
-/// Serializes tests: the HTTP client pool latches the first base URL it sees,
-/// so two servers alive at once would answer for each other.
-pub async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    LOCK.lock().await
-}
-
-/// Points the shared HTTP client pool at `uri`, the first time only.
-///
-/// `client::init` keeps the first configuration it is given and reads
-/// `CATION_API_BASE_URL` only when it builds the pool, so the origin is latched
-/// for the rest of the process: later calls cannot redirect anything.
-///
-/// Tests that need a server of their own therefore depend on two things that
-/// are not obvious from the call sites: `serial()` keeps at most one mock
-/// server alive at a time, and wiremock hands a dropped server back from its
-/// pool on the same port, so the latched origin keeps answering.
-pub fn set_api_base(uri: &str, api_key: &str) {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        override_env(uri);
-        client::init(api_key).unwrap();
-    });
-}
-
-/// The environment is the only way into a pool that is built once per process.
-#[expect(unsafe_code, reason = "test-only override of a process-global origin")]
-fn override_env(uri: &str) {
-    unsafe {
-        std::env::set_var(client::ENV_API_BASE_URL, uri);
-    }
 }
 
 /// A scratch directory removed when it goes out of scope, so a panicking test

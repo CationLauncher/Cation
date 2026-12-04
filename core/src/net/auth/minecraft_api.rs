@@ -48,11 +48,15 @@ pub struct Cape {
 }
 
 /// `XBL3.0 x=<uhs>;<xsts_token>`.
-pub async fn login_with_xbox(uhs: &str, xsts_token: &str) -> Result<String> {
+pub async fn login_with_xbox(
+    clients: &client::Clients,
+    uhs: &str,
+    xsts_token: &str,
+) -> Result<String> {
     let identity_token = format!("XBL3.0 x={uhs};{xsts_token}");
+    let clients = clients.clone();
     runtime::run(async move {
         let request = LoginWithXboxRequest { identity_token };
-        let clients = client::get();
         let response = clients
             .minecraft
             .post(clients.url("https://api.minecraftservices.com/authentication/login_with_xbox"))
@@ -65,10 +69,10 @@ pub async fn login_with_xbox(uhs: &str, xsts_token: &str) -> Result<String> {
     .await
 }
 
-pub async fn profile(minecraft_token: &str) -> Result<ProfileResponse> {
+pub async fn profile(clients: &client::Clients, minecraft_token: &str) -> Result<ProfileResponse> {
     let minecraft_token = minecraft_token.to_owned();
+    let clients = clients.clone();
     runtime::run(async move {
-        let clients = client::get();
         let response = clients
             .minecraft
             .get(clients.url("https://api.minecraftservices.com/minecraft/profile"))

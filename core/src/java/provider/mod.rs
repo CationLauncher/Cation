@@ -55,7 +55,12 @@ pub trait Provider: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Lists what this provider publishes for `host`.
-    fn available<'a>(&'a self, game_dir: &'a Path, host: &'a HostInfo) -> BoxFuture<'a, OfferList>;
+    fn available<'a>(
+        &'a self,
+        clients: &'a crate::net::client::Clients,
+        game_dir: &'a Path,
+        host: &'a HostInfo,
+    ) -> BoxFuture<'a, OfferList>;
 
     /// Installs one offer, reporting bytes as they land.
     ///
@@ -63,6 +68,7 @@ pub trait Provider: Send + Sync {
     /// the platform it was offered for.
     fn install<'a>(
         &'a self,
+        clients: &'a crate::net::client::Clients,
         game_dir: &'a Path,
         offer: &'a Offer,
         host: &'a HostInfo,

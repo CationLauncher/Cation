@@ -1,37 +1,20 @@
 //! Zulu listing and install against a wiremock server.
 //!
-//! A separate binary keeps this off the API base URL the other integration
-//! tests latch. The archive is built in memory and served over HTTP, so a real
-//! `.tar.gz` goes through the shipping download and unpack path.
-
-mod common;
+//! Each test starts the server it needs, so they run together and a test can
+//! serve a listing no other test would accept. The archive is built in memory
+//! and served over HTTP, so a real `.tar.gz` goes through the shipping download
+//! and unpack path.
 
 use std::io::Write as _;
+use std::path::Path;
 
+use crate::common::{TempDir, clients_for, sha256_hex};
 use cation_core::java::provider::{self, Offer};
 use cation_core::launcher::HostInfo;
-use common::{TempDir, set_api_base, sha256_hex};
-use tokio::sync::OnceCell;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-static SERVER: OnceCell<MockServer> = OnceCell::const_new();
-
 const JAVA_BIN: &[u8] = b"#!/bin/sh\necho java\n";
-
-/// The one server every test shares.
-///
-/// The client pool latches the base URL on first use, so a second server is
-/// unreachable; tests tell their mocks apart by query parameters.
-async fn server() -> &'static MockServer {
-    SERVER
-        .get_or_init(|| async {
-            let server = MockServer::start().await;
-            set_api_base(&server.uri(), "");
-            server
-        })
-        .await
-}
 
 /// Home directory inside the archive for this platform.
 ///
@@ -51,9 +34,6 @@ const FOOJAY_OS: &str = if cfg!(windows) {
 } else {
     "linux"
 };
-
-/// An OS other than this one, for mocks that must not shadow another test's.
-const OTHER_FOOJAY_OS: &str = if cfg!(windows) { "macos" } else { "windows" };
 
 /// What Foojay calls this machine's architecture.
 const FOOJAY_ARCH: &str = if cfg!(target_arch = "aarch64") {
@@ -219,43 +199,6 @@ fn host() -> HostInfo {
     HostInfo::detect()
 }
 
-/// A host with another OS and architecture, so its listing cannot be answered
-/// by the install test's mock.
-fn other_host() -> HostInfo {
-    if cfg!(windows) {
-        HostInfo::new("osx", "15.2.0", "amd64")
-    } else {
-        HostInfo::new("windows", "10.0", "amd64")
-    }
-}
-
-/// A third host, so this listing cannot be answered by another test's mock.
-///
-/// `install` rebuilds the runtime folder from the host it is given, so the
-/// host only has to differ from the other two; it never has to match this
-/// machine.
-fn unsafe_host() -> HostInfo {
-    if cfg!(target_os = "linux") {
-        HostInfo::new("osx", "15.2.0", "amd64")
-    } else {
-        HostInfo::new("linux", "6.8.0", "amd64")
-    }
-}
-
-/// What Foojay calls the OS of [`unsafe_host`].
-fn unsafe_foojay_os() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "macos"
-    } else {
-        "linux"
-    }
-}
-
-/// Platform key of [`unsafe_host`].
-fn platform_of_other() -> String {
-    cation_core::java::managed::platform_for(&unsafe_host())
-}
-
 /// Platform key this host installs under.
 fn platform_key() -> String {
     cation_core::java::managed::platform_for(&HostInfo::detect())
@@ -267,12 +210,13 @@ fn scratch(name: &str) -> TempDir {
 
 #[tokio::test]
 async fn lists_only_builds_minecraft_can_use() {
-    let server = server().await;
-    mount(server).await;
+    let server = MockServer::start().await;
+    let clients = clients_for(&server, "");
+    mount(&server).await;
 
     let dir = scratch("list");
     let zulu = provider::find("zulu").unwrap();
-    let listed = zulu.available(dir.path(), &host()).await;
+    let listed = zulu.available(&clients, dir.path(), &host()).await;
 
     assert!(!listed.failed);
     let ids: Vec<&str> = listed
@@ -290,16 +234,17 @@ async fn lists_only_builds_minecraft_can_use() {
 
 #[tokio::test]
 async fn installs_an_archive_into_the_managed_layout() {
-    let server = server().await;
-    mount(server).await;
+    let server = MockServer::start().await;
+    let clients = clients_for(&server, "");
+    mount(&server).await;
 
     let dir = scratch("install");
     let zulu = provider::find("zulu").unwrap();
-    let listed = zulu.available(dir.path(), &host()).await;
+    let listed = zulu.available(&clients, dir.path(), &host()).await;
     let offer: &Offer = &listed.offers[0];
 
     let installed = zulu
-        .install(dir.path(), offer, &HostInfo::detect(), None)
+        .install(&clients, dir.path(), offer, &HostInfo::detect(), None)
         .await
         .unwrap();
     // The fixture holds two files: the launcher and the release marker.
@@ -325,11 +270,11 @@ async fn installs_an_archive_into_the_managed_layout() {
     assert_eq!(managed[0].platform, platform);
 
     // The listing reports the install once it is on disk.
-    let after = zulu.available(dir.path(), &host()).await;
+    let after = zulu.available(&clients, dir.path(), &host()).await;
     assert!(after.offers[0].installed);
 
     // A second install replaces the tree rather than nesting inside it.
-    zulu.install(dir.path(), offer, &HostInfo::detect(), None)
+    zulu.install(&clients, dir.path(), offer, &HostInfo::detect(), None)
         .await
         .unwrap();
     let nested = install_root.join("zulu-21");
@@ -338,7 +283,8 @@ async fn installs_an_archive_into_the_managed_layout() {
 
 #[tokio::test]
 async fn a_digest_mismatch_leaves_nothing_behind() {
-    let server = server().await;
+    let server = MockServer::start().await;
+    let clients = clients_for(&server, "");
     let dir = scratch("mismatch");
 
     let archive = runtime_archive();
@@ -350,29 +296,25 @@ async fn a_digest_mismatch_leaves_nothing_behind() {
     Mock::given(method("GET"))
         .and(path("/disco/v3.0/packages"))
         .and(query_param("distribution", "zulu"))
-        // A listing for another host, so it cannot shadow the install test's.
-        .and(query_param("operating_system", OTHER_FOOJAY_OS))
+        .and(query_param("operating_system", FOOJAY_OS))
         .respond_with(ResponseTemplate::new(200).set_body_json(listing_body("usable-bad", bytes)))
-        .mount(server)
+        .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/disco/v3.0/ids/usable-bad"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
-        .mount(server)
+        .mount(&server)
         .await;
     Mock::given(method("GET"))
         .and(path("/objects/bad.tar.gz"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
-        .mount(server)
+        .mount(&server)
         .await;
 
     let zulu = provider::find("zulu").unwrap();
-    // The shared server cannot serve two listings for one host, so this test
-    // asks for a different one than the install test.
-    let bad_host = other_host();
-    let listed = zulu.available(dir.path(), &bad_host).await;
+    let listed = zulu.available(&clients, dir.path(), &host()).await;
     let err = zulu
-        .install(dir.path(), &listed.offers[0], &bad_host, None)
+        .install(&clients, dir.path(), &listed.offers[0], &host(), None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("SHA-256"), "got: {err}");
@@ -381,7 +323,7 @@ async fn a_digest_mismatch_leaves_nothing_behind() {
         .path()
         .join("runtime")
         .join("zulu-21")
-        .join(cation_core::java::managed::platform_for(&bad_host))
+        .join(platform_key())
         .join("zulu-21");
     assert!(!install_root.exists(), "no half-installed runtime");
     assert!(
@@ -392,12 +334,17 @@ async fn a_digest_mismatch_leaves_nothing_behind() {
 
 #[tokio::test]
 async fn an_unsupported_host_offers_nothing() {
-    let _ = server().await;
+    let server = MockServer::start().await;
+    let clients = clients_for(&server, "");
     let dir = scratch("unsupported");
     let zulu = provider::find("zulu").unwrap();
     // FreeBSD has no Zulu build, and asking for one must not error out.
     let listed = zulu
-        .available(dir.path(), &HostInfo::new("freebsd", "14.0", "amd64"))
+        .available(
+            &clients,
+            dir.path(),
+            &HostInfo::new("freebsd", "14.0", "amd64"),
+        )
         .await;
     assert_eq!(listed.offers.len(), 0);
     assert!(!listed.failed, "an empty platform is not a failure");
@@ -405,7 +352,11 @@ async fn an_unsupported_host_offers_nothing() {
     // Linux ARM has no platform key, so a build installed there would never
     // be found again.
     let arm = zulu
-        .available(dir.path(), &HostInfo::new("linux", "6.8.0", "aarch64"))
+        .available(
+            &clients,
+            dir.path(),
+            &HostInfo::new("linux", "6.8.0", "aarch64"),
+        )
         .await;
     assert_eq!(arm.offers.len(), 0);
     assert!(!arm.failed);
@@ -413,7 +364,8 @@ async fn an_unsupported_host_offers_nothing() {
 
 #[tokio::test]
 async fn an_unsafe_archive_name_writes_nothing() {
-    let server = server().await;
+    let server = MockServer::start().await;
+    let clients = clients_for(&server, "");
     let dir = scratch("unsafe-name");
     let archive = runtime_archive();
     let escape = format!("{}/objects/escape.tar.gz", server.uri());
@@ -422,10 +374,10 @@ async fn an_unsafe_archive_name_writes_nothing() {
     Mock::given(method("GET"))
         .and(path("/disco/v3.0/packages"))
         .and(query_param("distribution", "zulu"))
-        .and(query_param("operating_system", unsafe_foojay_os()))
-        .and(query_param("architecture", "x64"))
+        .and(query_param("operating_system", FOOJAY_OS))
+        .and(query_param("architecture", FOOJAY_ARCH))
         .respond_with(ResponseTemplate::new(200).set_body_json(listing_body("escape", bytes)))
-        .mount(server)
+        .mount(&server)
         .await;
     // The filename climbs out of the staging directory, so it has to be
     // refused before anything is written.
@@ -439,30 +391,49 @@ async fn an_unsafe_archive_name_writes_nothing() {
                 "checksum_type": "sha256"
             }]
         })))
-        .mount(server)
+        .mount(&server)
         .await;
 
     let zulu = provider::find("zulu").unwrap();
-    let listed = zulu.available(dir.path(), &unsafe_host()).await;
+    let listed = zulu.available(&clients, dir.path(), &host()).await;
     let err = zulu
-        .install(dir.path(), &listed.offers[0], &unsafe_host(), None)
+        .install(&clients, dir.path(), &listed.offers[0], &host(), None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsafe"), "got: {err}");
 
-    // Only the empty staging path is left behind; nothing is installed and the
-    // archive never lands outside it.
+    // The name is refused before anything is written, and the staging tree is
+    // removed on the way out: not one file is left behind.
     let install_root = dir
         .path()
         .join("runtime")
         .join("zulu-21")
-        .join(platform_of_other())
+        .join(platform_key())
         .join("zulu-21");
     assert!(!install_root.exists(), "nothing installed");
-    assert!(
-        !dir.path().parent().unwrap().join("escape.tar.gz").exists(),
-        "the archive did not escape the staging directory"
-    );
+    let written = files_below(dir.path());
+    assert!(written.is_empty(), "the archive wrote {written:?}");
+}
+
+/// Every file below `root`, so a write anywhere is visible wherever it landed.
+fn files_below(root: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 #[tokio::test]
