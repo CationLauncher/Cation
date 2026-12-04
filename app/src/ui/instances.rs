@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::list::{List, ListDelegate, ListItem, ListState};
@@ -46,7 +46,7 @@ impl Operation {
     }
 }
 
-/// The line under the list: work in flight, or what is wrong with a row.
+/// The line beside the buttons: work in flight, or what is wrong with a row.
 #[derive(Debug, Clone)]
 enum Status {
     /// Work is running.
@@ -59,8 +59,10 @@ impl Status {
     fn into_element(self, cx: &App) -> AnyElement {
         match self {
             Self::Busy(text) => working(text, cx).into_any_element(),
+            // A long name must not push the buttons aside.
             Self::Warn(text) => Label::new(text)
                 .text_xs()
+                .truncate()
                 .text_color(cx.theme().warning)
                 .into_any_element(),
         }
@@ -532,6 +534,8 @@ impl InstancesView {
 
 impl Render for InstancesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.selected(cx);
+        let has_selection = selected.is_some();
         // A row operation outranks a list read, and both outrank a remark about
         // the selection: the first two are work, the last is a fact.
         let status = match &self.operation {
@@ -541,10 +545,7 @@ impl Render for InstancesView {
                 // Reading has no failure of its own: a versions directory it
                 // cannot open is an empty list, so only the selection has
                 // anything left to report.
-                _ => self
-                    .selected(cx)
-                    .and_then(|row| problem(&row))
-                    .map(Status::Warn),
+                _ => selected.as_ref().and_then(problem).map(Status::Warn),
             },
         };
         let renaming = matches!(self.operation, Some(Operation::Rename { .. }));
@@ -564,46 +565,57 @@ impl Render for InstancesView {
                     .rounded(cx.theme().radius)
                     .child(List::new(&self.list).search_placeholder("Search instances")),
             )
-            // Kept even when empty: selecting a broken row must not resize the
-            // list out from under the pointer.
-            .child(div().h_5().child(match status {
-                Some(status) => status.into_element(cx),
-                None => div().into_any_element(),
-            }))
+            // The buttons set the row's height, so the status cannot resize the list.
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
                     .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(match status {
+                                Some(status) => status.into_element(cx),
+                                None => div().into_any_element(),
+                            }),
+                    )
+                    .child(
+                        Button::new("open-folder")
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Open the selected instance's folder")
+                            // A rename or a delete is moving that very folder.
+                            .disabled(self.busy() || !has_selection)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(row) = this.selected(cx) {
+                                    cx.reveal_path(&row.path);
+                                }
+                            })),
+                    )
+                    .child(
+                        // The bundled icon set has no pencil.
                         Button::new("rename")
-                            .primary()
                             .label("Rename")
                             .loading(renaming)
-                            .disabled(deleting)
+                            .disabled(deleting || !has_selection)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_rename(window, cx);
                             })),
                     )
                     .child(
                         Button::new("delete")
+                            .icon(IconName::Delete)
                             .label("Delete")
                             .loading(deleting)
-                            .disabled(renaming)
+                            .disabled(renaming || !has_selection)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_delete(window, cx);
                             })),
                     )
                     .child(
-                        Button::new("open-folder")
-                            .label("Open folder")
-                            .disabled(self.busy())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.reveal_path(&this.game_dir);
-                            })),
-                    )
-                    .child(
                         Button::new("refresh")
-                            .label("Refresh")
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Reload instances")
                             .loading(reading)
                             .disabled(self.busy())
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
