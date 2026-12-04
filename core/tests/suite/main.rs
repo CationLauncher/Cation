@@ -11,5 +11,5 @@ mod common;
 mod java_runtime;
 mod java_zulu;
 mod range;
-mod real_instances;
 mod vanilla_game;
+mod versions;
